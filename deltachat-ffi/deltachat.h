@@ -5098,6 +5098,16 @@ uint32_t        dc_contact_get_color         (const dc_contact_t* contact);
 char*           dc_contact_get_status        (const dc_contact_t* contact);
 
 /**
+ * Get the verified profile badge credential associated with a contact.
+ *
+ * @memberof dc_contact_t
+ * @param contact The contact object.
+ * @return The credential as JSON, or an empty string if unset.
+ *     Must be released using dc_str_unref(). Never returns NULL.
+ */
+char*           dc_contact_get_profile_badge (const dc_contact_t* contact);
+
+/**
  * Get the contact's last seen timestamp.
  *
  * @memberof dc_contact_t

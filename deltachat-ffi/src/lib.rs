@@ -4028,6 +4028,22 @@ pub unsafe extern "C" fn dc_contact_get_status(contact: *mut dc_contact_t) -> *m
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dc_contact_get_profile_badge(
+    contact: *mut dc_contact_t,
+) -> *mut libc::c_char {
+    if contact.is_null() {
+        eprintln!("ignoring careless call to dc_contact_get_profile_badge()");
+        return "".strdup();
+    }
+    let ffi_contact = unsafe { &*contact };
+    ffi_contact
+        .contact
+        .get_profile_badge()
+        .unwrap_or("")
+        .strdup()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_contact_get_last_seen(contact: *mut dc_contact_t) -> i64 {
     if contact.is_null() {
         eprintln!("ignoring careless call to dc_contact_get_last_seen()");
