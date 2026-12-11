@@ -1702,6 +1702,11 @@ WHERE addr=?
         self.status.as_str()
     }
 
+    /// Return the verified ArcaneChat badge credential, if the contact has one.
+    pub fn get_profile_badge(&self) -> Option<&str> {
+        self.param.get(Param::ProfileBadge)
+    }
+
     /// Returns whether end-to-end encryption to the contact is available.
     pub async fn e2ee_avail(&self, context: &Context) -> Result<bool> {
         if self.id == ContactId::SELF {

@@ -437,6 +437,7 @@ pub enum SystemMessageType {
     CallEnded,
     MessagePinned,
     MessageUnpinned,
+    BadgeGrant,
 }
 
 impl From<deltachat::mimeparser::SystemMessage> for SystemMessageType {
@@ -468,6 +469,7 @@ impl From<deltachat::mimeparser::SystemMessage> for SystemMessageType {
             SystemMessage::CallEnded => SystemMessageType::CallEnded,
             SystemMessage::MessagePinned => SystemMessageType::MessagePinned,
             SystemMessage::MessageUnpinned => SystemMessageType::MessageUnpinned,
+            SystemMessage::BadgeGrant => SystemMessageType::BadgeGrant,
         }
     }
 }

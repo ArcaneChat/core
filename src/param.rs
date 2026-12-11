@@ -222,6 +222,9 @@ pub enum Param {
     /// For Contacts and Chats: timestamp of avatar update.
     AvatarTimestamp = b'J',
 
+    /// For Contacts: issuer-signed ArcaneChat supporter badge credential.
+    ProfileBadge = b'!',
+
     /// For Chats: timestamp of status/signature/footer update.
     EphemeralSettingsTimestamp = b'B',
 

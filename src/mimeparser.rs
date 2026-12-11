@@ -31,8 +31,8 @@ use crate::message::{self, Message, MsgId, Viewtype, get_vcard_summary, set_msg_
 use crate::param::{Param, Params};
 use crate::simplify::{SimplifiedText, simplify};
 use crate::sync::SyncItems;
-use crate::tools::{get_filemeta, parse_receive_headers, time, validate_id};
 use crate::tools::validate_group_id;
+use crate::tools::{get_filemeta, parse_receive_headers, time, validate_id};
 use crate::{chatlist_events, location, tools};
 
 /// A parsed MIME message.
@@ -240,6 +240,9 @@ pub enum SystemMessage {
 
     /// Webxdc info added with `info` set in `send_webxdc_status_update()`.
     WebxdcInfoMessage = 32,
+
+    /// Hidden, issuer-signed badge grant payload.
+    BadgeGrant = 1000,
 
     /// This message contains a users iroh node address.
     IrohNodeAddr = 40,
@@ -738,6 +741,8 @@ impl MimeMessage {
                 self.is_system_message = SystemMessage::MessagePinned;
             } else if value == "message-unpinned" {
                 self.is_system_message = SystemMessage::MessageUnpinned;
+            } else if value == "badge-grant" {
+                self.is_system_message = SystemMessage::BadgeGrant;
             }
         } else if self.get_header(HeaderDef::ChatGroupMemberRemoved).is_some() {
             self.is_system_message = SystemMessage::MemberRemovedFromGroup;

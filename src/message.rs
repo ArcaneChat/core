@@ -1094,6 +1094,7 @@ impl Message {
             | SystemMessage::MultiDeviceSync
             | SystemMessage::WebxdcStatusUpdate
             | SystemMessage::WebxdcInfoMessage
+            | SystemMessage::BadgeGrant
             | SystemMessage::IrohNodeAddr
             | SystemMessage::CallAccepted
             | SystemMessage::CallEnded

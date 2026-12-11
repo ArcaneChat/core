@@ -165,6 +165,10 @@ pub enum Config {
     /// Own status to display, sent in message footer.
     Selfstatus,
 
+    /// Whether the account includes its supporter badge in encrypted profile updates.
+    #[strum(props(default = "1"))]
+    AdvertiseBadge,
+
     /// Own avatar filename.
     Selfavatar,
 
@@ -487,6 +491,7 @@ impl Config {
                 | Self::MdnsEnabled
                 | Self::Selfavatar
                 | Self::Selfstatus
+                | Self::AdvertiseBadge
                 | Self::ForceEncryption,
         )
     }
@@ -648,6 +653,7 @@ impl Context {
             | Config::ProxyEnabled
             | Config::BccSelf
             | Config::MdnsEnabled
+            | Config::AdvertiseBadge
             | Config::Configured
             | Config::Bot
             | Config::SyncMsgs
@@ -754,6 +760,9 @@ impl Context {
         }
         if key.is_synced() {
             self.emit_event(EventType::ConfigSynced { key });
+        }
+        if key == Config::AdvertiseBadge {
+            self.emit_event(EventType::ContactsChanged(Some(crate::contact::ContactId::SELF)));
         }
         if !sync {
             return Ok(());
