@@ -15,8 +15,8 @@ use mailparse::SingleInfo;
 use regex::{Regex, regex};
 
 use crate::chat::{
-    self, Chat, ChatId, ChatIdBlocked, ChatVisibility, is_contact_in_chat, save_broadcast_secret,
-    admin_group_fingerprint,
+    self, Chat, ChatId, ChatIdBlocked, ChatVisibility, admin_group_fingerprint, is_contact_in_chat,
+    save_broadcast_secret,
 };
 use crate::config::Config;
 use crate::constants::{Blocked, Chattype, EDITED_PREFIX};
@@ -865,6 +865,34 @@ pub(crate) async fn receive_imf_inner(
         && let Err(err) = receive_broadcast_reactions(context, broadcast_reactions).await
     {
         warn!(context, "Cannot apply broadcast reactions: {err:#}.");
+    }
+
+    if mime_parser.is_system_message == SystemMessage::BadgeGrant {
+        let signer_fingerprint = mime_parser
+            .signature
+            .as_ref()
+            .map(|(fingerprint, _)| fingerprint.hex());
+        if let (Some(signer_fingerprint), Some(part)) =
+            (signer_fingerprint, mime_parser.parts.first())
+        {
+            if let Err(err) =
+                crate::badge::receive_grant(context, &part.msg, &signer_fingerprint).await
+            {
+                warn!(context, "Ignoring invalid badge grant: {err:#}.");
+            }
+        } else {
+            warn!(
+                context,
+                "Ignoring badge grant without a valid signed E2EE message."
+            );
+        }
+    }
+
+    if let Some(encoded_badge) = mime_parser.get_header(HeaderDef::ChatUserBadge)
+        && !matches!(from_id, ContactId::UNDEFINED | ContactId::SELF)
+        && let Err(err) = crate::badge::receive_profile_badge(context, from_id, encoded_badge).await
+    {
+        warn!(context, "Ignoring invalid profile badge: {err:#}.");
     }
 
     if let Some(avatar_action) = &mime_parser.user_avatar
@@ -2121,10 +2149,11 @@ async fn add_parts(
         }
     }
 
-    let hidden = mime_parser.parts.iter().all(|part| part.is_reaction);
+    let hidden = mime_parser.is_system_message == SystemMessage::BadgeGrant
+        || mime_parser.parts.iter().all(|part| part.is_reaction);
     let mut parts = mime_parser.parts.iter().peekable();
     while let Some(part) = parts.next() {
-        let hidden = part.is_reaction;
+        let hidden = mime_parser.is_system_message == SystemMessage::BadgeGrant || part.is_reaction;
         // A reaction summary of a broadcast channel (`Chat-Broadcast-States:`) is sent as an empty
         // reaction to the latest channel message, but it is not a reaction of the sender.
         // Applying it would remove the owner's own reaction and, on another device of the owner,

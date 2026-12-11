@@ -65,6 +65,7 @@ pub enum HeaderDef {
     ChatGroupDescriptionTimestamp,
     ChatGroupAvatar,
     ChatUserAvatar,
+    ChatUserBadge,
     ChatVoiceMessage,
     ChatGroupMemberRemoved,
     ChatGroupMemberRemovedFpr,

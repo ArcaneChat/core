@@ -58,6 +58,7 @@ pub use events::*;
 mod aheader;
 pub mod appversions;
 mod autorelay;
+pub mod badge;
 pub mod blob;
 pub mod calls;
 pub mod chat;

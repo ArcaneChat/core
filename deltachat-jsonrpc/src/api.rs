@@ -8,6 +8,7 @@ use std::{collections::HashMap, str::FromStr};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use deltachat::EventEmitter;
 pub use deltachat::accounts::Accounts;
+use deltachat::badge;
 use deltachat::blob::BlobObject;
 use deltachat::calls::ice_servers;
 use deltachat::chat::{
@@ -2526,6 +2527,19 @@ impl CommandApi {
         } else {
             Ok(Some(reactions.into()))
         }
+    }
+
+    /// Sign the exact badge JSON string with the active account key and send it as a hidden,
+    /// encrypted badge-grant message. Only the pinned ArcaneChat issuer account can issue badges.
+    async fn send_badge(
+        &self,
+        account_id: u32,
+        contact_id: u32,
+        badge_json: String,
+    ) -> Result<u32> {
+        let ctx = self.get_context(account_id).await?;
+        let msg_id = badge::send_badge(&ctx, ContactId::new(contact_id), &badge_json).await?;
+        Ok(msg_id.to_u32())
     }
 
     async fn send_msg(&self, account_id: u32, chat_id: u32, data: MessageData) -> Result<u32> {

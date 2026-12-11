@@ -910,7 +910,10 @@ impl MimeFactory {
     }
 
     fn should_attach_profile_data(msg: &Message) -> bool {
-        msg.param.get_cmd() != SystemMessage::SecurejoinMessage || {
+        !matches!(
+            msg.param.get_cmd(),
+            SystemMessage::SecurejoinMessage | SystemMessage::BadgeGrant
+        ) || {
             let step = msg.param.get(Param::Arg).unwrap_or_default();
             // Don't attach profile data at the earlier SecureJoin steps:
             // - The corresponding messages, i.e. "v{c,g}-request" and "v{c,g}-auth-required" are
@@ -1585,6 +1588,7 @@ impl MimeFactory {
                 SystemMessage::MultiDeviceSync => {}
                 SystemMessage::WebxdcStatusUpdate => {}
                 SystemMessage::WebxdcInfoMessage => {}
+                SystemMessage::BadgeGrant => {}
                 SystemMessage::IrohNodeAddr => {}
                 SystemMessage::ChatE2ee => {}
                 SystemMessage::CallAccepted => {}
@@ -1726,6 +1730,12 @@ impl MimeFactory {
                 headers.push((
                     "Chat-Content",
                     mail_builder::headers::raw::Raw::new("message-unpinned").into(),
+                ));
+            }
+            SystemMessage::BadgeGrant => {
+                headers.push((
+                    "Chat-Content",
+                    mail_builder::headers::raw::Raw::new("badge-grant").into(),
                 ));
             }
             _ => {}
@@ -1969,6 +1979,17 @@ impl MimeFactory {
 
         let avatar_is_attached =
             self.attach_selfavatar && self.pre_message_mode != PreMessageMode::Post;
+        if Self::should_attach_profile_data(&msg) {
+            if let Some(badge) = crate::badge::self_badge(context).await? {
+                headers.push((
+                    HeaderDef::ChatUserBadge.get_headername(),
+                    mail_builder::headers::raw::Raw::new(crate::badge::encode_profile_badge(
+                        &badge,
+                    ))
+                    .into(),
+                ));
+            }
+        }
         if avatar_is_attached {
             match context.get_config(Config::Selfavatar).await? {
                 Some(path) => match build_avatar_file(context, &path).await {
