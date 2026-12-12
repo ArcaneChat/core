@@ -5098,6 +5098,25 @@ uint32_t        dc_contact_get_color         (const dc_contact_t* contact);
 char*           dc_contact_get_status        (const dc_contact_t* contact);
 
 /**
+ * Get the contact's OpenPGP fingerprint as an uppercase hexadecimal string.
+ *
+ * @memberof dc_contact_t
+ * @param contact The contact object.
+ * @return The fingerprint, or an empty string if the contact has no fingerprint.
+ *     Must be released using dc_str_unref(). Never returns NULL.
+ */
+char*           dc_contact_get_fingerprint    (const dc_contact_t* contact);
+
+/**
+ * Return whether the contact's fingerprint is the official ArcaneChat's.
+ *
+ * @memberof dc_contact_t
+ * @param contact The contact object.
+ * @return 1 if the fingerprint matches, 0 otherwise.
+ */
+int             dc_contact_is_verified        (const dc_contact_t* contact);
+
+/**
  * Get the verified profile badge credential associated with a contact.
  *
  * @memberof dc_contact_t

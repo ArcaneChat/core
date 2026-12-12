@@ -41,6 +41,11 @@ struct SignedBadge {
     signature: String,
 }
 
+/// Returns whether a fingerprint belongs to the ArcaneChat badge issuer.
+pub fn is_official_issuer_fingerprint(fingerprint: &str) -> bool {
+    fingerprint.eq_ignore_ascii_case(ISSUER_FINGERPRINT)
+}
+
 fn issuer_public_key() -> Result<SignedPublicKey> {
     let (key, _) = SignedPublicKey::from_armor_single(Cursor::new(ISSUER_PUBLIC_KEY_ASC))
         .context("cannot parse embedded ArcaneChat badge issuer key")?;

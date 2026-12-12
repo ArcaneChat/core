@@ -3952,6 +3952,44 @@ pub unsafe extern "C" fn dc_contact_get_addr(contact: *mut dc_contact_t) -> *mut
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dc_contact_get_fingerprint(
+    contact: *mut dc_contact_t,
+) -> *mut libc::c_char {
+    if contact.is_null() {
+        eprintln!("ignoring careless call to dc_contact_get_fingerprint()");
+        return "".strdup();
+    }
+    let ffi_contact = unsafe { &*contact };
+    block_on(deltachat::contact::get_contact_fingerprint(
+        &ffi_contact.context,
+        ffi_contact.contact.get_id(),
+    ))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+    .strdup()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dc_contact_is_verified(contact: *mut dc_contact_t) -> libc::c_int {
+    if contact.is_null() {
+        eprintln!("ignoring careless call to dc_contact_is_verified()");
+        return 0;
+    }
+    let ffi_contact = unsafe { &*contact };
+    block_on(deltachat::contact::get_contact_fingerprint(
+        &ffi_contact.context,
+        ffi_contact.contact.get_id(),
+    ))
+    .ok()
+    .flatten()
+    .is_some_and(|fingerprint| {
+        deltachat::badge::is_official_issuer_fingerprint(&fingerprint)
+    })
+    .into()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_contact_get_name(contact: *mut dc_contact_t) -> *mut libc::c_char {
     if contact.is_null() {
         eprintln!("ignoring careless call to dc_contact_get_name()");
