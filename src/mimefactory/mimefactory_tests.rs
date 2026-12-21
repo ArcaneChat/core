@@ -1,4 +1,3 @@
-use deltachat_contact_tools::ContactAddress;
 use mail_builder::headers::Header;
 use mailparse::{MailHeaderMap, addrparse_header};
 use pgp::armor;
@@ -11,20 +10,19 @@ use std::time::Duration;
 
 use super::*;
 use crate::chat::{
-    self, ChatId, add_contact_to_chat, create_group, create_group_unencrypted,
-    remove_contact_from_chat, send_text_msg,
+    self, ChatId, add_contact_to_chat, create_group, remove_contact_from_chat, send_text_msg,
 };
 use crate::chatlist::Chatlist;
 use crate::constants;
-use crate::contact::{Origin, import_public_key, import_vcard};
+use crate::contact::{import_public_key, import_vcard};
 use crate::headerdef::HeaderDef;
 use crate::key::{load_self_secret_key, secret_key_to_public_key};
 use crate::message;
 use crate::mimeparser::MimeMessage;
 use crate::receive_imf::receive_imf;
-use crate::test_utils::{self, SentMessage};
+use crate::test_utils::{self, SentMessage, receive_encrypted_imf};
 use crate::test_utils::{TestContext, TestContextManager, get_chat_msg};
-use crate::tools::SystemTime;
+use crate::tools::{SystemTime, validate_id};
 
 fn render_email_address(display_name: &str, addr: &str) -> String {
     let mut output = Vec::<u8>::new();
@@ -113,17 +111,18 @@ fn test_header_encoding() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_manually_set_subject() -> Result<()> {
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await?;
-    let chat = t.create_chat_with_contact("bob", "bob@example.org").await;
+    let mut tcm = TestContextManager::new();
+    let t = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = t.create_chat_id(bob).await;
 
     let mut msg = Message::new(Viewtype::Text);
     msg.set_subject("Subjeeeeect".to_string());
 
-    let sent_msg = t.send_msg(chat.id, &mut msg).await;
-    let payload = sent_msg.payload();
+    let sent_msg = t.send_msg(chat_id, &mut msg).await;
+    let parsed = bob.parse_msg(&sent_msg).await;
 
-    assert_eq!(payload.match_indices("Subject: Subjeeeeect").count(), 1);
+    assert_eq!(parsed.get_subject().as_deref(), Some("Subjeeeeect"));
 
     Ok(())
 }
@@ -182,17 +181,17 @@ async fn test_subject_from_dc() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_subject_outgoing() {
     // 3. Send the first message to a new contact
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await.unwrap();
+    let mut tcm = TestContextManager::new();
+    let bob = &tcm.bob().await;
 
-    assert_eq!(first_subject_str(t).await, "Message from ...");
+    let t = &tcm.alice().await;
+    assert_eq!(first_subject_str(t, bob).await, "Message from ...");
 
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await.unwrap();
+    let t = &tcm.alice().await;
     t.set_config(Config::Displayname, Some("Alice"))
         .await
         .unwrap();
-    assert_eq!(first_subject_str(t).await, "Message from Alice");
+    assert_eq!(first_subject_str(t, bob).await, "Message from Alice");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -231,8 +230,8 @@ async fn test_subject_mdn() {
     let mut tcm = TestContextManager::new();
     let t = &tcm.alice().await;
     let bob = &tcm.bob().await;
-    t.allow_unencrypted().await.unwrap();
-    receive_imf(
+    receive_encrypted_imf(
+        t,
         t,
         b"From: alice@example.org\r\n\
           To: bob@example.net\r\n\
@@ -242,7 +241,6 @@ async fn test_subject_mdn() {
           Date: Sun, 22 Mar 2020 22:37:56 +0000\r\n\
           \r\n\
           hello\r\n",
-        false,
     )
     .await
     .unwrap();
@@ -275,47 +273,6 @@ async fn test_subject_mdn() {
     let mf = MimeFactory::from_msg(t, new_msg).await.unwrap();
     // The subject string should not be "Re: message opened"
     assert_eq!("Re: Hello, Bob", mf.subject_str(t).await.unwrap());
-}
-
-/// Tests that MDN for unencrypted message can be created without throwing an error.
-///
-/// We do not send unencrypted MDNs, but do not want SMTP loop to get stuck
-/// if we somehow request the creation of unencrypted MDN.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_mdn_create_unencrypted() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = tcm.alice().await;
-    alice.allow_unencrypted().await?;
-    alice
-        .set_config(Config::Displayname, Some("Alice Exampleorg"))
-        .await?;
-    let bob = tcm.bob().await;
-    bob.allow_unencrypted().await?;
-    bob.set_config(Config::Displayname, Some("Bob Examplenet"))
-        .await?;
-    bob.set_config(Config::Selfstatus, Some("Bob Examplenet"))
-        .await?;
-    bob.set_config_bool(Config::MdnsEnabled, true).await?;
-
-    // MDN for unencrypted message.
-    // Should not happen, but should also not throw an error.
-    let mut msg = Message::new(Viewtype::Text);
-    let chat_alice = alice.create_email_chat(&bob).await.id;
-    let sent = alice.send_msg(chat_alice, &mut msg).await;
-
-    let rcvd = bob.recv_msg(&sent).await;
-    message::markseen_msgs(&bob, vec![rcvd.id]).await?;
-    let queued_mdn = mdn(&bob, rcvd.from_id, &rcvd.rfc724_mid, vec![]).await?;
-
-    // Only sending MDN to self (if BCC-self is enabled) because address-contact recipient has no key.
-    assert!(queued_mdn.recipients.is_empty());
-
-    // MDNs are always encrypted, even if requested for unencrypted message.
-    assert!(queued_mdn.encryption.is_encrypted());
-
-    bob.assert_warn("has no key, sending to self").await;
-
-    Ok(())
 }
 
 /// Tests that MDNs sent in reply to encrypted messages are encrypted
@@ -409,7 +366,6 @@ async fn test_mdn_autocrypt_throttle() -> Result<()> {
     bob.sql
         .execute("UPDATE transports SET add_timestamp=?", (time(),))
         .await?;
-    *bob.self_public_key.lock().await = None;
     assert!(mdn_has_aheader(&bob, &alice, &rcvd).await?);
     assert!(!mdn_has_aheader(&bob, &alice, &rcvd).await?);
 
@@ -501,26 +457,16 @@ async fn test_subject_in_group() -> Result<()> {
     Ok(())
 }
 
-async fn first_subject_str(t: TestContext) -> String {
-    let contact_id = Contact::add_or_lookup(
-        &t,
-        "Dave",
-        &ContactAddress::new("dave@example.com").unwrap(),
-        Origin::ManuallyCreated,
-    )
-    .await
-    .unwrap()
-    .0;
-
-    let chat_id = ChatId::create_for_contact(&t, contact_id).await.unwrap();
+async fn first_subject_str(t: &TestContext, recipient: &TestContext) -> String {
+    let chat_id = t.create_chat_id(recipient).await;
 
     let mut new_msg = Message::new_text("Hi".to_string());
     new_msg.chat_id = chat_id;
-    chat::send_msg(&t, chat_id, &mut new_msg).await.unwrap();
+    chat::send_msg(t, chat_id, &mut new_msg).await.unwrap();
 
-    let mf = MimeFactory::from_msg(&t, new_msg).await.unwrap();
+    let mf = MimeFactory::from_msg(t, new_msg).await.unwrap();
 
-    mf.subject_str(&t).await.unwrap()
+    mf.subject_str(t).await.unwrap()
 }
 
 // In `imf_raw`, From has to be bob@example.net, To has to be alice@example.org
@@ -683,42 +629,6 @@ async fn test_render_reply() {
         .unwrap();
 }
 
-/// Tests that avatar is not sent in unencrypted messages.
-///
-/// Avatars for address-contacts are not displayed anyway.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_no_unencrypted_selfavatar() -> anyhow::Result<()> {
-    // create chat with bob, set selfavatar
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await?;
-    let chat = t.create_chat_with_contact("bob", "bob@example.org").await;
-
-    let file = t.dir.path().join("avatar.png");
-    let bytes = include_bytes!("../../test-data/image/avatar64x64.png");
-    tokio::fs::write(&file, bytes).await?;
-    t.set_config(Config::Selfavatar, Some(file.to_str().unwrap()))
-        .await?;
-
-    let mut msg = Message::new_text("this is the text!".to_string());
-
-    let sent_msg = t.send_msg(chat.id, &mut msg).await;
-    let payload = sent_msg.payload();
-
-    // The message has a single MIME part.
-    assert_eq!(payload.match_indices("multipart/").count(), 0);
-
-    assert_eq!(payload.match_indices("Message-ID:").count(), 1);
-    assert_eq!(payload.match_indices("Subject:").count(), 1);
-    assert_eq!(payload.match_indices("Autocrypt:").count(), 1);
-    assert_eq!(payload.match_indices("Chat-User-Avatar:").count(), 0);
-    assert_eq!(payload.match_indices("text/plain").count(), 1);
-    assert_eq!(payload.match_indices("Message-ID:").count(), 1);
-
-    assert_eq!(payload.match_indices("this is the text!").count(), 1);
-
-    Ok(())
-}
-
 /// Test that removed member address does not go into the `To:` field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_remove_member_bcc() -> Result<()> {
@@ -729,25 +639,23 @@ async fn test_remove_member_bcc() -> Result<()> {
     let alice = &tcm.alice().await;
     let bob = &tcm.bob().await;
     let charlie = &tcm.charlie().await;
-    alice.allow_unencrypted().await?;
 
     let alice_addr = alice.get_primary_self_addr().await?;
     let bob_addr = bob.get_primary_self_addr().await?;
     let charlie_addr = charlie.get_primary_self_addr().await?;
 
-    let bob_id = alice.add_or_lookup_address_contact_id(bob).await;
-    let charlie_id = alice.add_or_lookup_address_contact_id(charlie).await;
+    let charlie_id = alice.add_or_lookup_contact_id(charlie).await;
 
-    let alice_chat_id = create_group_unencrypted(alice, "foo").await?;
-    add_contact_to_chat(alice, alice_chat_id, bob_id).await?;
-    add_contact_to_chat(alice, alice_chat_id, charlie_id).await?;
+    let alice_chat_id = alice
+        .create_group_with_members("foo", &[bob, charlie])
+        .await;
     send_text_msg(alice, alice_chat_id, "Creating a group".to_string()).await?;
 
     remove_contact_from_chat(alice, alice_chat_id, charlie_id).await?;
     let remove = alice.pop_sent_msg().await;
-    let remove_payload = remove.payload();
-    let parsed = mailparse::parse_mail(remove_payload.as_bytes())?;
-    let to = parsed
+    let parsed = bob.parse_msg(&remove).await;
+    let decrypted = mailparse::parse_mail(&parsed.decoded_data)?;
+    let to = decrypted
         .headers
         .get_first_header("To")
         .context("no To: header parsed")?;
@@ -765,13 +673,6 @@ async fn test_remove_member_bcc() -> Result<()> {
         }
     }
 
-    alice
-        .assert_warn("No good message identifying the chat found")
-        .await;
-    alice
-        .assert_warn("No good message identifying the chat found")
-        .await;
-
     Ok(())
 }
 
@@ -779,19 +680,20 @@ async fn test_remove_member_bcc() -> Result<()> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_from_before_autocrypt() -> Result<()> {
     // create chat with bob
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await?;
-    let chat = t.create_chat_with_contact("bob", "bob@example.org").await;
+    let mut tcm = TestContextManager::new();
+    let t = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat_id = t.create_chat_id(bob).await;
 
-    // send message to bob: that should get multipart/mixed because of the avatar moved to inner header;
-    // make sure, `Subject:` stays in the outer header (imf header)
     let mut msg = Message::new_text("this is the text!".to_string());
 
-    let sent_msg = t.send_msg(chat.id, &mut msg).await;
-    let payload = sent_msg.payload();
+    let sent_msg = t.send_msg(chat_id, &mut msg).await;
+    let parsed = bob.parse_msg(&sent_msg).await;
+    let payload = str::from_utf8(&parsed.decoded_data)?;
 
-    assert_eq!(payload.match_indices("Autocrypt:").count(), 1);
-    assert_eq!(payload.match_indices("From:").count(), 1);
+    assert_eq!(payload.match_indices("\r\nAutocrypt:").count(), 1);
+    assert_eq!(payload.match_indices("From:").count(), 2);
+    assert_eq!(payload.match_indices("HP-Outer: From:").count(), 1);
 
     assert!(payload.match_indices("From:").next() < payload.match_indices("Autocrypt:").next());
 
@@ -813,7 +715,7 @@ async fn test_protected_headers_directive() -> Result<()> {
     // Long messages are truncated and MimeMessage::decoded_data is set for them. We need
     // decoded_data to check presence of the necessary headers.
     msg.set_text("a".repeat(constants::DC_DESIRED_TEXT_LEN + 1));
-    msg.set_file_from_bytes(&bob, "foo.bar", b"content", None)?;
+    msg.set_file_from_bytes(&bob, "foo.bar", b"content")?;
     let sent = bob.send_msg(chat, &mut msg).await;
     assert!(msg.get_showpadlock());
     assert!(sent.payload.contains("\r\nSubject: [...]\r\n"));
@@ -822,7 +724,11 @@ async fn test_protected_headers_directive() -> Result<()> {
     let mut payload = str::from_utf8(&mime.decoded_data)?.splitn(2, "\r\n\r\n");
     let part = payload.next().unwrap();
     assert_eq!(
-        part.match_indices("multipart/mixed; protected-headers=\"v1\"")
+        part.match_indices("Content-Type: multipart/mixed").count(),
+        1
+    );
+    assert_eq!(
+        part.match_indices("protected-headers=\"v1\"; hp=\"cipher\"")
             .count(),
         1
     );
@@ -933,27 +839,6 @@ async fn test_bcc_self() -> Result<()> {
     Ok(())
 }
 
-/// Regression test: mimefactory should never create an empty to header,
-/// also not if the Selftalk parameter is missing
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_no_empty_to_header() -> Result<()> {
-    let alice = &TestContext::new_alice().await;
-    alice.allow_unencrypted().await?;
-    let mut self_chat = alice.get_self_chat().await;
-    self_chat.param.remove(Param::Selftalk);
-    self_chat.update_param(alice).await?;
-
-    let payload = alice.send_text(self_chat.id, "Hi").await.payload;
-    assert!(
-        // It would be equally fine if the payload contained `To: alice@example.org` or similar,
-        // as long as it's a valid header
-        payload.contains("To: \"hidden-recipients\":;"),
-        "Payload doesn't contain correct To: header: {payload}"
-    );
-
-    Ok(())
-}
-
 /// Parses ASCII-armored message and checks that it only has PKESK and SEIPD packets.
 ///
 /// Panics if SEIPD packets are not of expected version.
@@ -1058,7 +943,6 @@ Subject: [...]
 Content-Type: multipart/encrypted; protocol="application/pgp-encrypted";
  boundary="BOUNDARY"
 
-
 --BOUNDARY
 Content-Type: application/pgp-encrypted; charset="utf-8"
 Content-Transfer-Encoding: 7bit
@@ -1069,119 +953,6 @@ Version: 1
 Content-Type: application/octet-stream; charset="utf-8"
 Content-Transfer-Encoding: 7bit
 
-"#
-    .replace("\n", "\r\n");
-    assert_eq!(
-        unencrypted, expected,
-        "---------------- Actual: ----------------
-{unencrypted}
------------------------------------------
-actual (debug print): {unencrypted:?}
-expected (debug print): {expected:?}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_render_unencrypted_msg_basic() -> Result<()> {
-    let alice = &TestContext::new_alice().await;
-    alice.allow_unencrypted().await?;
-
-    let chat = alice
-        .create_chat_with_contact("Bob", "bob@example.net")
-        .await;
-    let sent = alice.send_text(chat.id, "Hello!").await;
-    let unencrypted = normalized_payload(sent).await;
-
-    let expected = r#"From: <alice@example.org>
-Message-ID: <MESSAGE_ID@localhost>
-MIME-Version: 1.0
-Autocrypt: addr=alice@example.org; prefer-encrypt=mutual;
- keydata=mDMEXlh13RYJKwYBBAHaRw8BAQdAzfVIAleCXMJrq8VeLlEVof6ITCviMktKjmcBKAu4m5
- DCtAQfFggAZgUCXlh13RYhBC5vossjtTLXKGNLWGSwj2Gp7ZRDAhsDAh4JBAsJCAcFFQgJCgsDFgIB
- AycJAgIZASwUgAAAAAASABFyZWxheXNAY2hhdG1haWwuYXRhbGljZUBleGFtcGxlLm9yZwAAb1QA/0
- HbvPN3/Vn02Gk1dcQMEcyGyETld9dSsRo8uwHAyW35AQCrFJjAQFLTud7XK61uYt9BC/QHipCfIGbq
- X1FjMbTUC80TPGFsaWNlQGV4YW1wbGUub3JnPsKRBBMWCAA5BQJeWHXdFiEELm+iyyO1MtcoY0tYZL
- CPYantlEMCGwMCHgkECwkIBwUVCAkKCwMWAgEDJwkCAhkBAAoJEGSwj2Gp7ZRD1m4A/iOifEzIOiP8
- wW0O8I/sg69gQtG8Czn4MsVV6Ea1EyIqAP4uByHaUJdy8MSQPfv/Usr09KsidNgy2Jh37yg82fKUBr
- g4BF5Ydd0SCisGAQQBl1UBBQEBB0AG7cjWy2SFAU8KnltlubVW67rFiyfp01JrRe6Xqy22HQMBCAeI
- eAQYFggAIBYhBC5vossjtTLXKGNLWGSwj2Gp7ZRDBQJeWHXdAhsMAAoJEGSwj2Gp7ZRDLo8BAObE8G
- nsGVwKzNqCvHeWgJsqhjS3C6gvSlV3tEm9XmF6AQDXucIyVfoBwoyMh2h6cSn/ATn5QJb35pgo+ivp
- 3jsMAg==
-Content-Type: text/plain; charset="utf-8"
-Date: DATE
-To: <bob@example.net>
-Subject: Message from ...
-References: <MESSAGE_ID@localhost>
-Chat-Version: 1.0
-Content-Transfer-Encoding: 7bit
-
-Hello!"#
-        .replace("\n", "\r\n");
-    assert_eq!(
-        unencrypted, expected,
-        "---------------- Actual: ----------------
-{unencrypted}
------------------------------------------
-actual (debug print): {unencrypted:?}
-expected (debug print): {expected:?}"
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_render_unencrypted_msg_with_attachment() -> Result<()> {
-    let alice = &TestContext::new_alice().await;
-    alice.allow_unencrypted().await?;
-
-    let chat = alice
-        .create_chat_with_contact("Bob", "bob@example.net")
-        .await;
-    let mut msg = Message::new(Viewtype::File);
-    msg.set_text("Hello!".to_string());
-    msg.set_file_from_bytes(alice, "foo.bar", b"content", None)?;
-    let sent = alice.send_msg(chat.id, &mut msg).await;
-    let unencrypted = normalized_payload(sent).await;
-
-    let expected = r#"From: <alice@example.org>
-Message-ID: <MESSAGE_ID@localhost>
-MIME-Version: 1.0
-Autocrypt: addr=alice@example.org; prefer-encrypt=mutual;
- keydata=mDMEXlh13RYJKwYBBAHaRw8BAQdAzfVIAleCXMJrq8VeLlEVof6ITCviMktKjmcBKAu4m5
- DCtAQfFggAZgUCXlh13RYhBC5vossjtTLXKGNLWGSwj2Gp7ZRDAhsDAh4JBAsJCAcFFQgJCgsDFgIB
- AycJAgIZASwUgAAAAAASABFyZWxheXNAY2hhdG1haWwuYXRhbGljZUBleGFtcGxlLm9yZwAAb1QA/0
- HbvPN3/Vn02Gk1dcQMEcyGyETld9dSsRo8uwHAyW35AQCrFJjAQFLTud7XK61uYt9BC/QHipCfIGbq
- X1FjMbTUC80TPGFsaWNlQGV4YW1wbGUub3JnPsKRBBMWCAA5BQJeWHXdFiEELm+iyyO1MtcoY0tYZL
- CPYantlEMCGwMCHgkECwkIBwUVCAkKCwMWAgEDJwkCAhkBAAoJEGSwj2Gp7ZRD1m4A/iOifEzIOiP8
- wW0O8I/sg69gQtG8Czn4MsVV6Ea1EyIqAP4uByHaUJdy8MSQPfv/Usr09KsidNgy2Jh37yg82fKUBr
- g4BF5Ydd0SCisGAQQBl1UBBQEBB0AG7cjWy2SFAU8KnltlubVW67rFiyfp01JrRe6Xqy22HQMBCAeI
- eAQYFggAIBYhBC5vossjtTLXKGNLWGSwj2Gp7ZRDBQJeWHXdAhsMAAoJEGSwj2Gp7ZRDLo8BAObE8G
- nsGVwKzNqCvHeWgJsqhjS3C6gvSlV3tEm9XmF6AQDXucIyVfoBwoyMh2h6cSn/ATn5QJb35pgo+ivp
- 3jsMAg==
-Content-Type: multipart/mixed;
- boundary="BOUNDARY"
-Date: DATE
-To: <bob@example.net>
-Subject: Message from ...
-References: <MESSAGE_ID@localhost>
-Chat-Version: 1.0
-
-
---BOUNDARY
-Content-Type: text/plain; charset="utf-8"
-Content-Transfer-Encoding: 7bit
-
-Hello!
---BOUNDARY
-Content-Type: application/octet-stream
-Content-Disposition: attachment; filename="foo.bar"
-Content-Transfer-Encoding: base64
-
-Y29udGVudA==
-
---BOUNDARY--
 "#
     .replace("\n", "\r\n");
     assert_eq!(
@@ -1208,6 +979,9 @@ async fn normalized_payload(sent: SentMessage<'_>) -> String {
         .and_then(|(_, rest)| rest.split_once('"'))
         .map(|(b, _)| b)
     {
+        // We generate boundaries using create_id().
+        assert!(validate_id(boundary));
+        assert_eq!(boundary.len(), 24);
         payload = payload.replace(boundary, "BOUNDARY");
     }
 

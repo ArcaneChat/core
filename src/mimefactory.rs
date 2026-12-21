@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use anyhow::{Context as _, Result, bail, format_err};
+use anyhow::{Context as _, Result, bail, ensure, format_err};
 use base64::Engine as _;
 use data_encoding::BASE32_NOPAD;
 use deltachat_contact_tools::sanitize_bidi_characters;
 use iroh_gossip::proto::TopicId;
 use mail_builder::headers::HeaderType;
 use mail_builder::headers::address::Address;
+use mail_builder::headers::content_type::ContentType;
 use mail_builder::headers::raw::Raw;
 use mail_builder::headers::text::Text;
 use mail_builder::mime::MimePart;
@@ -38,6 +39,7 @@ use crate::smtp::queue::{
     Encryption as QueuedEncryption, QueuedMail, SideEffects as QueueSideEffects, ToBeQueuedMail,
 };
 use crate::stock_str;
+use crate::tools::create_id;
 use crate::tools::{IsNoneOrEmpty, create_outgoing_rfc724_mid, remove_subject_prefix, time};
 use crate::webxdc::StatusUpdateSerial;
 
@@ -121,7 +123,7 @@ pub struct MimeFactory {
     /// config-name while `from_displayname` is set to the overridden name.
     /// From the perspective of the receiver,
     /// a set `Sender:`-header is used as an indicator that the name is overridden;
-    /// names are alsways read from the `From:`-header.
+    /// names are always read from the `From:`-header.
     sender_displayname: Option<String>,
 
     selfstatus: String,
@@ -314,9 +316,10 @@ pub(crate) fn render_queued_mail(
     outer_headers.extend(b"MIME-Version: 1.0\r\n");
 
     if should_attach_pubkey {
+        let public_key = crate::pgp::minimize_autocrypt_certificate(public_key);
         let aheader = Aheader {
             addr: from_addr,
-            public_key: public_key.clone(),
+            public_key,
             prefer_encrypt: EncryptPreference::Mutual,
         };
         let autocrypt_header = mail_builder::headers::raw::Raw::new(aheader.to_string());
@@ -394,6 +397,7 @@ pub(crate) fn render_queued_mail(
             encryption_keyring.extend(encryption_pubkeys);
 
             let encrypted = crate::pgp::pk_encrypt(
+                crate::pgp::pgp_time(),
                 full_raw_message,
                 encryption_keyring,
                 sign_key,
@@ -501,16 +505,6 @@ impl MimeFactory {
             Encryption::Asymmetric {
                 encryption_pubkeys: Vec::new(),
             }
-        } else if chat.is_mailing_list() {
-            let list_post = chat
-                .param
-                .get(Param::ListPost)
-                .context("Can't write to mailinglist without ListPost param")?;
-            to.push(("".to_string(), list_post.to_string()));
-            recipients.push(list_post.to_string());
-
-            // Do not encrypt messages to mailing lists.
-            Encryption::No
         } else if let Some(fp) = must_have_only_one_recipient(&msg, &chat) {
             let fp = fp?;
             // In a broadcast channel, only send member-added/removed messages
@@ -552,16 +546,10 @@ impl MimeFactory {
                 None
             };
 
-            let is_encrypted = if msg
+            let is_encrypted = !msg
                 .param
                 .get_bool(Param::ForcePlaintext)
-                .unwrap_or_default()
-            {
-                false
-            } else {
-                msg.param.get_bool(Param::GuaranteeE2ee).unwrap_or_default()
-                    || chat.is_encrypted(context).await?
-            };
+                .unwrap_or_default();
 
             let mut keys = Vec::new();
             let mut missing_key_addresses = BTreeSet::new();
@@ -595,20 +583,37 @@ impl MimeFactory {
                         let add_timestamp: i64 = row.get(4)?;
                         let remove_timestamp: i64 = row.get(5)?;
                         let public_key_bytes_opt: Option<Vec<u8>> = row.get(6)?;
-                        Ok((authname, addr, fingerprint, id, add_timestamp, remove_timestamp, public_key_bytes_opt))
+                        Ok((
+                            authname,
+                            addr,
+                            fingerprint,
+                            id,
+                            add_timestamp,
+                            remove_timestamp,
+                            public_key_bytes_opt,
+                        ))
                     },
                     |rows| {
                         let mut past_member_timestamps = Vec::new();
                         let mut past_member_fingerprints = Vec::new();
 
                         for row in rows {
-                            let (authname, addr, fingerprint, id, add_timestamp, remove_timestamp, public_key_bytes_opt) = row?;
+                            let (
+                                authname,
+                                addr,
+                                fingerprint,
+                                id,
+                                add_timestamp,
+                                remove_timestamp,
+                                public_key_bytes_opt,
+                            ) = row?;
 
-                            let public_key_opt = if let Some(public_key_bytes) = &public_key_bytes_opt {
-                                Some(SignedPublicKey::from_slice(public_key_bytes)?)
-                            } else {
-                                None
-                            };
+                            let public_key_opt =
+                                if let Some(public_key_bytes) = &public_key_bytes_opt {
+                                    Some(SignedPublicKey::from_slice(public_key_bytes)?)
+                                } else {
+                                    None
+                                };
 
                             let addr = if id == ContactId::SELF {
                                 from_addr.to_string()
@@ -624,7 +629,9 @@ impl MimeFactory {
                                     let addrs = addresses_from_public_key(&public_key);
                                     keys.push((addr.clone(), public_key));
                                     addrs
-                                } else if id != ContactId::SELF && !should_encrypt_symmetrically(&msg, &chat) {
+                                } else if id != ContactId::SELF
+                                    && !should_encrypt_symmetrically(&msg, &chat)
+                                {
                                     missing_key_addresses.insert(addr.clone());
                                     if is_encrypted {
                                         warn!(context, "Missing key for {addr}");
@@ -632,7 +639,8 @@ impl MimeFactory {
                                     None
                                 } else {
                                     None
-                                }.unwrap_or_else(|| vec![addr.clone()]);
+                                }
+                                .unwrap_or_else(|| vec![addr.clone()]);
 
                                 if !recipients_contain_addr(&to, &addr) {
                                     if id != ContactId::SELF {
@@ -644,10 +652,13 @@ impl MimeFactory {
                                         if is_encrypted {
                                             if !fingerprint.is_empty() {
                                                 member_fingerprints.push(fingerprint);
-                                            } else if id == ContactId::SELF {
-                                                member_fingerprints.push(self_fingerprint.to_string());
                                             } else {
-                                                ensure_and_debug_assert!(member_fingerprints.is_empty(), "If some member is a key-contact, all other members should be key-contacts too");
+                                                ensure_and_debug_assert!(
+                                                    id == ContactId::SELF,
+                                                    "Member fingerprint missing"
+                                                );
+                                                member_fingerprints
+                                                    .push(self_fingerprint.to_string());
                                             }
                                         }
                                         member_timestamps.push(add_timestamp);
@@ -659,28 +670,32 @@ impl MimeFactory {
                                 // member is not actually part of the group.
                                 if !recipients_contain_addr(&past_members, &addr) {
                                     if let Some(email_to_remove) = email_to_remove
-                                        && email_to_remove == addr {
-                                            let relays = if let Some(public_key) = public_key_opt {
-                                                let addrs = addresses_from_public_key(&public_key);
-                                                keys.push((addr.clone(), public_key));
-                                                addrs
-                                            } else if id != ContactId::SELF && !should_encrypt_symmetrically(&msg, &chat)  {
-                                                missing_key_addresses.insert(addr.clone());
-                                                if is_encrypted {
-                                                    warn!(context, "Missing key for {addr}");
-                                                }
-                                                None
-                                            } else {
-                                                None
-                                            }.unwrap_or_else(|| vec![addr.clone()]);
-
-                                            // This is a "member removed" message,
-                                            // we need to notify removed member
-                                            // that it was removed.
-                                            if id != ContactId::SELF {
-                                                recipients.extend(relays);
+                                        && email_to_remove == addr
+                                    {
+                                        let relays = if let Some(public_key) = public_key_opt {
+                                            let addrs = addresses_from_public_key(&public_key);
+                                            keys.push((addr.clone(), public_key));
+                                            addrs
+                                        } else if id != ContactId::SELF
+                                            && !should_encrypt_symmetrically(&msg, &chat)
+                                        {
+                                            missing_key_addresses.insert(addr.clone());
+                                            if is_encrypted {
+                                                warn!(context, "Missing key for {addr}");
                                             }
+                                            None
+                                        } else {
+                                            None
                                         }
+                                        .unwrap_or_else(|| vec![addr.clone()]);
+
+                                        // This is a "member removed" message,
+                                        // we need to notify removed member
+                                        // that it was removed.
+                                        if id != ContactId::SELF {
+                                            recipients.extend(relays);
+                                        }
+                                    }
                                     if !undisclosed_recipients {
                                         past_members.push((name, addr.clone()));
                                         past_member_timestamps.push(remove_timestamp);
@@ -688,12 +703,15 @@ impl MimeFactory {
                                         if is_encrypted {
                                             if !fingerprint.is_empty() {
                                                 past_member_fingerprints.push(fingerprint);
-                                            } else if id == ContactId::SELF {
+                                            } else {
+                                                ensure_and_debug_assert!(
+                                                    id == ContactId::SELF,
+                                                    "Member fingerprint missing"
+                                                );
                                                 // It's fine to have self in past members
                                                 // if we are leaving the group.
-                                                past_member_fingerprints.push(self_fingerprint.to_string());
-                                            } else {
-                                                ensure_and_debug_assert!(past_member_fingerprints.is_empty(), "If some past member is a key-contact, all other past members should be key-contacts too");
+                                                past_member_fingerprints
+                                                    .push(self_fingerprint.to_string());
                                             }
                                         }
                                     }
@@ -704,20 +722,25 @@ impl MimeFactory {
                         ensure_and_debug_assert!(
                             member_timestamps.len() >= to.len(),
                             "member_timestamps.len() ({}) < to.len() ({})",
-                            member_timestamps.len(), to.len());
+                            member_timestamps.len(),
+                            to.len()
+                        );
                         ensure_and_debug_assert!(
                             member_fingerprints.is_empty() || member_fingerprints.len() >= to.len(),
                             "member_fingerprints.len() ({}) < to.len() ({})",
-                            member_fingerprints.len(), to.len());
+                            member_fingerprints.len(),
+                            to.len()
+                        );
 
                         if to.len() > 1
-                            && let Some(position) = to.iter().position(|(_, x)| x == &from_addr) {
-                                to.remove(position);
-                                member_timestamps.remove(position);
-                                if is_encrypted {
-                                    member_fingerprints.remove(position);
-                                }
+                            && let Some(position) = to.iter().position(|(_, x)| x == &from_addr)
+                        {
+                            to.remove(position);
+                            member_timestamps.remove(position);
+                            if is_encrypted {
+                                member_fingerprints.remove(position);
                             }
+                        }
 
                         member_timestamps.extend(past_member_timestamps);
                         if is_encrypted {
@@ -1286,11 +1309,11 @@ impl MimeFactory {
 
             // Multiple parts, render as multipart.
             if self.msg.param.get_cmd() == SystemMessage::MultiDeviceSync {
-                MimePart::new("multipart/report; report-type=multi-device-sync", parts)
+                multipart("multipart/report; report-type=multi-device-sync", parts)
             } else if self.msg.param.get_cmd() == SystemMessage::WebxdcStatusUpdate {
-                MimePart::new("multipart/report; report-type=status-update", parts)
+                multipart("multipart/report; report-type=status-update", parts)
             } else {
-                MimePart::new("multipart/mixed", parts)
+                multipart("multipart/mixed", parts)
             }
         };
 
@@ -1351,9 +1374,10 @@ impl MimeFactory {
                         continue;
                     }
 
+                    let public_key = crate::pgp::minimize_autocrypt_certificate(key);
                     let header = Aheader {
                         addr: addr.clone(),
-                        public_key: key.clone(),
+                        public_key,
                         // Autocrypt 1.1.0 specification says that
                         // `prefer-encrypt` attribute SHOULD NOT be included.
                         prefer_encrypt: EncryptPreference::NoPreference,
@@ -1400,7 +1424,7 @@ impl MimeFactory {
                 // for compatibility with chatmail relays
                 // that allow to send these messages unencrypted,
                 // but only as long as they have this MIME structure.
-                MimePart::new("multipart/mixed", vec![message])
+                multipart("multipart/mixed", vec![message])
             } else {
                 message
             };
@@ -1432,7 +1456,8 @@ impl MimeFactory {
 
         let kml_file = location::get_message_kml(self.msg.timestamp_sort, latitude, longitude);
         let part = MimePart::new("application/vnd.google-earth.kml+xml", kml_file)
-            .attachment("message.kml");
+            .attachment("message.kml")
+            .transfer_encoding("binary");
         Some(part)
     }
 
@@ -1449,7 +1474,8 @@ impl MimeFactory {
         };
 
         let part = MimePart::new("application/vnd.google-earth.kml+xml", kml_content)
-            .attachment("location.kml");
+            .attachment("location.kml")
+            .transfer_encoding("binary");
         Ok(Some((part, last_added_location_timestamp)))
     }
 
@@ -1466,13 +1492,11 @@ impl MimeFactory {
         let mut placeholdertext = None;
 
         if chat.typ == Chattype::Group {
-            // Send group ID unless it is an ad hoc group that has no ID.
-            if !chat.grpid.is_empty() {
-                headers.push((
-                    "Chat-Group-ID",
-                    mail_builder::headers::raw::Raw::new(chat.grpid.clone()).into(),
-                ));
-            }
+            ensure!(!chat.grpid.is_empty());
+            headers.push((
+                "Chat-Group-ID",
+                mail_builder::headers::raw::Raw::new(chat.grpid.clone()).into(),
+            ));
         }
 
         if chat.typ == Chattype::Group || chat.typ == Chattype::OutBroadcast {
@@ -1582,7 +1606,6 @@ impl MimeFactory {
                 SystemMessage::EphemeralTimerChanged => {}
                 SystemMessage::ChatProtectionEnabled => {}
                 SystemMessage::ChatProtectionDisabled => {}
-                SystemMessage::InvalidUnencryptedMail => {}
                 SystemMessage::SecurejoinWait => {}
                 SystemMessage::SecurejoinWaitTimeout => {}
                 SystemMessage::MultiDeviceSync => {}
@@ -1902,7 +1925,7 @@ impl MimeFactory {
                 None
             };
             if let Some(html) = html {
-                main_part = MimePart::new(
+                main_part = multipart(
                     "multipart/alternative",
                     vec![main_part, MimePart::new("text/html", html)],
                 )
@@ -1970,6 +1993,7 @@ impl MimeFactory {
                         StatusUpdateSerial::MIN,
                         StatusUpdateSerial::MAX,
                         None,
+                        true,
                     )
                     .await?
             {
@@ -2033,7 +2057,7 @@ impl MimeFactory {
 /// Takes the encrypted part, wraps it in a MimePart,
 /// and sets the appropriate Content-Type for the outer message
 pub(crate) fn wrap_encrypted_part(encrypted: String) -> MimePart<'static> {
-    MimePart::new(
+    multipart(
         "multipart/encrypted; protocol=\"application/pgp-encrypted\"",
         vec![
             // Autocrypt part 1
@@ -2122,11 +2146,11 @@ async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'s
         .param
         .get_file_blob(context)?
         .context("msg has no file")?;
-    let mime = match msg.viewtype {
-        Viewtype::Webxdc => Some("application/webxdc+zip"),
-        _ => msg.param.get(Param::MimeType),
-    };
-    let mimetype = mime.unwrap_or("application/octet-stream").to_string();
+    let mimetype = msg
+        .param
+        .get(Param::MimeType)
+        .unwrap_or("application/octet-stream")
+        .to_string();
     let body = fs::read(blob.to_abs_path()).await?;
 
     // create mime part, for Content-Disposition, see RFC 2183.
@@ -2134,7 +2158,9 @@ async fn build_body_file(context: &Context, msg: &Message) -> Result<MimePart<'s
     // at least on tested Thunderbird and Gma'l in 2017.
     // But I've heard about problems with inline and outl'k, so we just use the attachment-type until we
     // run into other problems ...
-    let mail = MimePart::new(mimetype, body).attachment(sanitize_bidi_characters(&file_name));
+    let mail = MimePart::new(mimetype, body)
+        .attachment(sanitize_bidi_characters(&file_name))
+        .transfer_encoding("binary");
 
     Ok(mail)
 }
@@ -2282,7 +2308,7 @@ fn mdn_body(rfc724_mid: &str, additional_msg_ids: Vec<String>) -> MimePart<'stat
             + "\r\n"
     };
 
-    MimePart::new(
+    multipart(
         "multipart/report; report-type=disposition-notification",
         vec![
             text_part,
@@ -2390,7 +2416,7 @@ fn keyupdate_body() -> MimePart<'static> {
         "message/disposition-notification",
         "Disposition: automatic-action/MDN-sent-automatically; processed\r\n",
     );
-    MimePart::new(
+    multipart(
         "multipart/report; report-type=disposition-notification",
         vec![text_part, machine_part],
     )
@@ -2437,6 +2463,18 @@ pub(crate) fn part_to_bytes(message: MimePart<'static>) -> Vec<u8> {
     let mut raw_message = Vec::new();
     message.write_part(&mut raw_message);
     raw_message
+}
+
+/// Creates multipart message with a custom MIME boundary.
+///
+/// mail-builder as of version 2.0.1 generates MIME boundaries using custom RNG
+/// to avoid dependency on `rand` crate: <https://github.com/stalwartlabs/mail-builder/issues/3>
+/// We depend on `rand` anyway, so can as well use unpredictable cryptographic RNG.
+fn multipart(content_type: &'static str, parts: Vec<MimePart<'static>>) -> MimePart<'static> {
+    MimePart::new(
+        ContentType::new(content_type).attribute("boundary", create_id()),
+        parts,
+    )
 }
 
 #[cfg(test)]

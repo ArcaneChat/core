@@ -28,7 +28,7 @@ use deltachat::ephemeral::Timer as EphemeralTimer;
 use deltachat::imex::BackupProvider;
 use deltachat::key::preconfigure_keypair;
 use deltachat::message::MsgId;
-use deltachat::qr_code_generator::{create_qr_svg, generate_backup_qr, get_securejoin_qr_svg};
+use deltachat::qr_code_generator::create_qr_svg;
 use deltachat::stock_str::StockMessage;
 use deltachat::transport::add_pseudo_transport;
 use deltachat::webxdc::StatusUpdateSerial;
@@ -1338,33 +1338,6 @@ pub unsafe extern "C" fn dc_get_fresh_msg_cnt(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_get_similar_chatlist(
-    context: *mut dc_context_t,
-    chat_id: u32,
-) -> *mut dc_chatlist_t {
-    if context.is_null() {
-        eprintln!("ignoring careless call to dc_get_similar_chatlist()");
-        return ptr::null_mut();
-    }
-    let context = unsafe { &*context };
-
-    let chat_id = ChatId::new(chat_id);
-    match block_on(chat_id.get_similar_chatlist(context))
-        .context("failed to get similar chatlist")
-        .log_err(context)
-    {
-        Ok(list) => {
-            let ffi_list = ChatlistWrapper {
-                context: context.clone(),
-                list,
-            };
-            Box::into_raw(Box::new(ffi_list))
-        }
-        Err(_) => ptr::null_mut(),
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_estimate_deletion_cnt(
     context: *mut dc_context_t,
     from_server: libc::c_int,
@@ -2110,23 +2083,6 @@ pub unsafe extern "C" fn dc_create_contact(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_add_address_book(
-    context: *mut dc_context_t,
-    addr_book: *const libc::c_char,
-) -> libc::c_int {
-    if context.is_null() || addr_book.is_null() {
-        eprintln!("ignoring careless call to dc_add_address_book()");
-        return 0;
-    }
-    let ctx = unsafe { &*context };
-
-    match block_on(Contact::add_address_book(ctx, &to_string_lossy(addr_book))) {
-        Ok(cnt) => cnt as libc::c_int,
-        Err(_) => 0,
-    }
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_make_vcard(
     context: *mut dc_context_t,
     contact_id: u32,
@@ -2406,27 +2362,6 @@ pub unsafe extern "C" fn dc_get_securejoin_qr(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_get_securejoin_qr_svg(
-    context: *mut dc_context_t,
-    chat_id: u32,
-) -> *mut libc::c_char {
-    if context.is_null() {
-        eprintln!("ignoring careless call to dc_get_securejoin_qr_svg()");
-        return "".strdup();
-    }
-    let ctx = unsafe { &*context };
-    let chat_id = if chat_id == 0 {
-        None
-    } else {
-        Some(ChatId::new(chat_id))
-    };
-
-    block_on(get_securejoin_qr_svg(ctx, chat_id))
-        .unwrap_or_log_default(ctx, "Failed to generate securejoin QR code SVG")
-        .strdup()
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_join_securejoin(
     context: *mut dc_context_t,
     qr: *const libc::c_char,
@@ -2543,14 +2478,18 @@ pub unsafe extern "C" fn dc_get_locations(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_create_qr_svg(payload: *const libc::c_char) -> *mut libc::c_char {
-    if payload.is_null() {
+pub unsafe extern "C" fn dc_create_qr_svg(
+    context: *mut dc_context_t,
+    payload: *const libc::c_char,
+) -> *mut libc::c_char {
+    if context.is_null() || payload.is_null() {
         eprintln!("ignoring careless call to dc_create_qr_svg()");
         return "".strdup();
     }
+    let ctx = unsafe { &*context };
 
-    create_qr_svg(&to_string_lossy(payload))
-        .unwrap_or_else(|_| "".to_string())
+    block_on(create_qr_svg(ctx, &to_string_lossy(payload)))
+        .unwrap_or_log_default(ctx, "Failed to create QR code")
         .strdup()
 }
 
@@ -2899,20 +2838,6 @@ pub unsafe extern "C" fn dc_chat_get_name(chat: *mut dc_chat_t) -> *mut libc::c_
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_chat_get_mailinglist_addr(chat: *mut dc_chat_t) -> *mut libc::c_char {
-    if chat.is_null() {
-        eprintln!("ignoring careless call to dc_chat_get_mailinglist_addr()");
-        return "".strdup();
-    }
-    let ffi_chat = unsafe { &*chat };
-    ffi_chat
-        .chat
-        .get_mailinglist_addr()
-        .unwrap_or_default()
-        .strdup()
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_chat_get_profile_image(chat: *mut dc_chat_t) -> *mut libc::c_char {
     if chat.is_null() {
         eprintln!("ignoring careless call to dc_chat_get_profile_image()");
@@ -3007,18 +2932,6 @@ pub unsafe extern "C" fn dc_chat_can_send(chat: *mut dc_chat_t) -> libc::c_int {
         .context("can_send failed")
         .log_err(&ffi_chat.context)
         .unwrap_or_default() as libc::c_int
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_chat_is_encrypted(chat: *mut dc_chat_t) -> libc::c_int {
-    if chat.is_null() {
-        eprintln!("ignoring careless call to dc_chat_is_encrypted()");
-        return 0;
-    }
-    let ffi_chat = unsafe { &*chat };
-
-    block_on(ffi_chat.chat.is_encrypted(&ffi_chat.context))
-        .unwrap_or_log_default(&ffi_chat.context, "Failed dc_chat_is_encrypted") as libc::c_int
 }
 
 #[unsafe(no_mangle)]
@@ -3419,16 +3332,6 @@ pub unsafe extern "C" fn dc_msg_get_duration(msg: *mut dc_msg_t) -> libc::c_int 
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_msg_get_showpadlock(msg: *mut dc_msg_t) -> libc::c_int {
-    if msg.is_null() {
-        eprintln!("ignoring careless call to dc_msg_get_showpadlock()");
-        return 0;
-    }
-    let ffi_msg = unsafe { &*msg };
-    ffi_msg.message.get_showpadlock() as libc::c_int
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_msg_is_bot(msg: *mut dc_msg_t) -> libc::c_int {
     if msg.is_null() {
         eprintln!("ignoring careless call to dc_msg_is_bot()");
@@ -3692,7 +3595,7 @@ pub unsafe extern "C" fn dc_msg_set_file_and_deduplicate(
     msg: *mut dc_msg_t,
     file: *const libc::c_char,
     name: *const libc::c_char,
-    filemime: *const libc::c_char,
+    _filemime: *const libc::c_char,
 ) {
     if msg.is_null() || file.is_null() {
         eprintln!("ignoring careless call to dc_msg_set_file_and_deduplicate()");
@@ -3706,7 +3609,6 @@ pub unsafe extern "C" fn dc_msg_set_file_and_deduplicate(
             &ffi_msg.context,
             unsafe { as_path(file) },
             to_opt_string_lossy(name).as_deref(),
-            to_opt_string_lossy(filemime).as_deref(),
         )
         .context("Failed to set file")
         .log_err(&ffi_msg.context)
@@ -4120,15 +4022,6 @@ pub unsafe extern "C" fn dc_contact_is_bot(contact: *mut dc_contact_t) -> libc::
     unsafe { (*contact).contact.is_bot() as libc::c_int }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_contact_is_key_contact(contact: *mut dc_contact_t) -> libc::c_int {
-    if contact.is_null() {
-        eprintln!("ignoring careless call to dc_contact_is_key_contact()");
-        return 0;
-    }
-    unsafe { (*contact).contact.is_key_contact() as libc::c_int }
-}
-
 // dc_lot_t
 
 pub type dc_lot_t = lot::Lot;
@@ -4254,25 +4147,6 @@ pub unsafe extern "C" fn dc_backup_provider_get_qr(
     let ctx = unsafe { &*ffi_provider.context };
     deltachat::qr::format_backup(&ffi_provider.provider.qr())
         .context("BackupProvider get_qr failed")
-        .log_err(ctx)
-        .set_last_error(ctx)
-        .unwrap_or_default()
-        .strdup()
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn dc_backup_provider_get_qr_svg(
-    provider: *const dc_backup_provider_t,
-) -> *mut libc::c_char {
-    if provider.is_null() {
-        eprintln!("ignoring careless call to dc_backup_provider_qr_svg()");
-        return "".strdup();
-    }
-    let ffi_provider = unsafe { &*provider };
-    let ctx = unsafe { &*ffi_provider.context };
-    let provider = &ffi_provider.provider;
-    block_on(generate_backup_qr(ctx, &provider.qr()))
-        .context("BackupProvider get_qr_svg failed")
         .log_err(ctx)
         .set_last_error(ctx)
         .unwrap_or_default()

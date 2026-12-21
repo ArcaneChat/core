@@ -43,17 +43,6 @@ pub struct ContactObject {
     badge: Option<String>,
     is_blocked: bool,
 
-    /// Is the contact a key contact.
-    is_key_contact: bool,
-
-    /// Is encryption available for this contact.
-    ///
-    /// This can only be true for key-contacts.
-    /// However, it is possible to have a key-contact
-    /// for which encryption is not available because we don't have a key yet,
-    /// e.g. if we just scanned the fingerprint from a QR code.
-    e2ee_avail: bool,
-
     /// the contact's last seen timestamp
     last_seen: i64,
     freshness: ContactFreshness,
@@ -82,8 +71,6 @@ impl ContactObject {
             profile_image, //BLOBS
             badge: contact.get_profile_badge().map(str::to_owned),
             is_blocked: contact.is_blocked(),
-            is_key_contact: contact.is_key_contact(),
-            e2ee_avail: contact.e2ee_avail(context).await?,
             last_seen: contact.last_seen(),
             freshness: contact.get_freshness().into(),
             is_bot: contact.is_bot(),

@@ -18,6 +18,7 @@ use async_channel::{self, Receiver, Sender};
 use async_imap::types::{Fetch, Flag, UnsolicitedResponse};
 use futures::TryStreamExt as _;
 use ratelimit::Ratelimit;
+use tokio::sync::MutexGuard;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -25,6 +26,7 @@ use crate::chat::{self, add_device_msg};
 use crate::config::Config;
 use crate::constants::DC_VERSION_STR;
 use crate::context::Context;
+use crate::download::DownloadState;
 use crate::ensure_and_debug_assert;
 use crate::events::EventType;
 use crate::headerdef::{HeaderDef, HeaderDefMap};
@@ -140,7 +142,7 @@ pub(crate) struct ServerMetadata {
     pub max_smtp_rcpt_to: Option<u32>,
 
     /// True if we think the relay supports push notifications.
-    /// This gates wether we attempt to write an encrypted device token
+    /// This gates whether we attempt to write an encrypted device token
     /// to per-transport IMAP metadata key `/private/devicetoken`.
     ///
     /// Any `/shared/vendor/deltachat/` entry identifies a chatmail relay.
@@ -584,6 +586,7 @@ impl Imap {
             .get_config_parsed(Config::DownloadLimit)
             .await?
             .filter(|&l| 0 < l);
+        let bcc_self = context.get_config_bool(Config::BccSelf).await?;
 
         // Store the info about IMAP messages in the database.
         for (uid, ref fetch_response) in msgs {
@@ -601,9 +604,23 @@ impl Imap {
                 .context("imap fetch response does not contain size")?;
 
             let delete = if let Some(message_id) = &message_id {
-                message::rfc724_mid_exists_ext(context, message_id, "deleted=1")
+                if message::rfc724_mid_exists_ext(context, message_id, "deleted=1")
                     .await?
                     .is_some_and(|(_msg_id, deleted)| deleted)
+                {
+                    info!(context, "Deleting locally deleted message {message_id}.");
+                    true
+                } else if !bcc_self
+                    && is_encrypted_copy_of_downloaded_msg(context, &headers, message_id).await?
+                {
+                    info!(
+                        context,
+                        "Deleting copy of already downloaded message {message_id}."
+                    );
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -612,17 +629,16 @@ impl Imap {
             // if the message has no real Message-ID.
             let message_id = message_id.unwrap_or_else(create_message_id);
 
-            if delete {
-                info!(context, "Deleting locally deleted message {message_id}.");
-            }
-
             let target = if delete { "" } else { folder };
 
+            // A deletion that commits between `rfc724_mid_exists_ext()` and this insert
+            // finds no `imap` row to mark, so the insert checks `msgs.deleted` itself.
             context
                 .sql
                 .execute(
                     "INSERT INTO imap (transport_id, rfc724_mid, folder, uid, uidvalidity, target)
-                       VALUES         (?,            ?,          ?,      ?,   ?,           ?)
+                       VALUES (?1, ?2, ?3, ?4, ?5, IIF((SELECT MIN(deleted) FROM msgs
+                               WHERE rfc724_mid=?2 OR pre_rfc724_mid=?2), '', ?6))
                        ON CONFLICT(transport_id, folder, uid, uidvalidity)
                        DO UPDATE SET rfc724_mid=excluded.rfc724_mid,
                                      target=excluded.target",
@@ -706,7 +722,14 @@ impl Imap {
 
         let actually_download_messages_future = async {
             session
-                .fetch_many_msgs(context, folder, uids_fetch, &uid_message_ids, sender)
+                .fetch_many_msgs(
+                    context,
+                    folder,
+                    uids_fetch,
+                    &uid_message_ids,
+                    sender,
+                    &_fetch_msgs_lock_guard,
+                )
                 .await
                 .context("fetch_many_msgs")
         };
@@ -1016,14 +1039,16 @@ impl Session {
         request_uids: Vec<u32>,
         uid_message_ids: &BTreeMap<u32, String>,
         received_msgs_channel: Sender<(u32, Option<ReceivedMsg>)>,
+        _fetch_msgs_lock_guard: &MutexGuard<'_, ()>,
     ) -> Result<()> {
         if request_uids.is_empty() {
             return Ok(());
         }
 
+        let transport_id = self.transport_id();
+
         for (request_uids, set) in build_sequence_sets(&request_uids)? {
             info!(context, "Starting UID FETCH of message set \"{}\".", set);
-            let transport_id = self.transport_id();
             let mut fetch_responses = self
                 .uid_fetch(&set, BODY_FULL)
                 .await
@@ -1108,7 +1133,7 @@ impl Session {
                 let Some(rfc724_mid) = uid_message_ids.get(&request_uid) else {
                     error!(
                         context,
-                        "No Message-ID corresponding to UID {} passed in uid_messsage_ids.",
+                        "No Message-ID corresponding to UID {} passed in uid_message_ids.",
                         request_uid
                     );
                     continue;
@@ -1546,13 +1571,6 @@ pub(crate) async fn prefetch_should_download(
     // We do not know the Message-ID or the Message-ID is missing (in this case, we create one in
     // the further process).
 
-    let maybe_ndn = if let Some(from) = headers.get_header_value(HeaderDef::From_) {
-        let from = from.to_ascii_lowercase();
-        from.contains("mailer-daemon") || from.contains("mail-daemon")
-    } else {
-        false
-    };
-
     let from = match mimeparser::get_from(headers) {
         Some(f) => f,
         None => return Ok(false),
@@ -1569,23 +1587,64 @@ pub(crate) async fn prefetch_should_download(
     // but for compatibility we still download legacy `Secure-Join: vc-request` messages.
     let is_legacy_securejoin = headers.get_header_value(HeaderDef::SecureJoin).is_some();
 
-    let is_encrypted = headers
-        .get_header_value(HeaderDef::ContentType)
-        .is_some_and(|content_type| {
-            mailparse::parse_content_type(&content_type).mimetype == "multipart/encrypted"
-        });
+    let is_encrypted = is_encrypted(headers);
 
     if flags.any(|f| f == Flag::Draft) {
         info!(context, "Ignoring draft message");
         return Ok(false);
     }
 
-    let should_download = maybe_ndn
-        || (!blocked_contact
-            && (is_legacy_securejoin
-                || is_encrypted
-                || !context.get_config_bool(Config::ForceEncryption).await?));
+    let should_download = !blocked_contact && (is_legacy_securejoin || is_encrypted);
     Ok(should_download)
+}
+
+fn is_encrypted(headers: &[mailparse::MailHeader<'_>]) -> bool {
+    headers
+        .get_header_value(HeaderDef::ContentType)
+        .is_some_and(|content_type| {
+            mailparse::parse_content_type(&content_type).mimetype == "multipart/encrypted"
+        })
+}
+
+/// Returns whether a new message is a copy of an already downloaded message.
+/// In single-device mode, this means that it can be deleted immediately.
+///
+/// Unencrypted copies are excluded, so that an old unencrypted email that appears with a new
+/// UID (e.g. because the user moved it with a classical MUA) is not deleted.
+async fn is_encrypted_copy_of_downloaded_msg(
+    context: &Context,
+    headers: &[mailparse::MailHeader<'_>],
+    message_id: &str,
+) -> Result<bool> {
+    if !is_encrypted(headers) {
+        return Ok(false);
+    }
+    context
+        .sql
+        .exists(
+            "SELECT COUNT(*) FROM msgs
+             WHERE (rfc724_mid=?1 AND download_state=?2)
+                OR pre_rfc724_mid=?1",
+            (message_id, DownloadState::Done),
+        )
+        .await
+}
+
+/// Marks all `imap` rows of a message for deletion on the server,
+/// including copies on other transports.
+pub(crate) async fn mark_msg_for_deletion(context: &Context, rfc724_mid: &str) -> Result<()> {
+    context
+        .sql
+        .execute(
+            "UPDATE imap SET target='' WHERE rfc724_mid=? AND target!=''",
+            (rfc724_mid,),
+        )
+        .await?;
+    // interrupt_inbox() so that all transports wake up and actually delete the message.
+    // This is mainly needed to ensure that the tests aren't flaky;
+    // on real devices, it would be fine to delete the message at the next iteration.
+    context.scheduler.interrupt_inbox().await;
+    Ok(())
 }
 
 /// Schedule marking the message as Seen on IMAP by adding all known IMAP messages corresponding to

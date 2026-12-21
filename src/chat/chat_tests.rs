@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use super::*;
 use crate::Event;
+use crate::chatlist::Chatlist;
 use crate::chatlist::get_archived_cnt;
 use crate::constants::{
     self, DC_GCL_ARCHIVED_ONLY, DC_GCL_NO_SPECIALS, N_MSGS_TO_NEW_BROADCAST_MEMBER,
@@ -835,7 +836,6 @@ async fn test_self_talk() -> Result<()> {
     let chat = &t.get_self_chat().await;
     assert!(!chat.id.is_special());
     assert!(chat.is_self_talk());
-    assert!(chat.is_encrypted(&t).await?);
     assert!(chat.visibility == ChatVisibility::Normal);
     assert!(!chat.is_device_talk());
     assert!(chat.can_send(&t).await?);
@@ -1033,18 +1033,6 @@ async fn test_device_chat_cannot_sent() {
 
     let msg_id = add_device_msg(&t, None, Some(&mut msg)).await.unwrap();
     assert!(forward_msgs(&t, &[msg_id], device_chat_id).await.is_err());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_device_chat_is_encrypted() {
-    let t = TestContext::new_alice().await;
-    t.update_device_chats().await.unwrap();
-    let device_chat_id = ChatId::get_for_contact(&t, ContactId::DEVICE)
-        .await
-        .unwrap();
-
-    let device_chat = Chat::load_from_db(&t, device_chat_id).await.unwrap();
-    assert!(device_chat.is_encrypted(&t).await.unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1310,7 +1298,7 @@ async fn test_marknoticed_all_chats() -> Result<()> {
         .set_visibility(&alice.ctx, ChatVisibility::Archived)
         .await?;
 
-    tcm.section("bob: receive messages, accept all chats and send a reply to each messsage");
+    tcm.section("bob: receive messages, accept all chats and send a reply to each message");
 
     while let Some(sent_msg) = alice.pop_sent_msg_opt().await {
         let bob_message = bob.recv_msg(&sent_msg).await;
@@ -1429,30 +1417,14 @@ async fn test_markfresh_chat() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_archive_fresh_msgs() -> Result<()> {
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await?;
-
-    async fn msg_from(t: &TestContext, name: &str, num: u32) -> Result<()> {
-        receive_imf(
-            t,
-            format!(
-                "From: {name}@example.net\n\
-                     To: alice@example.org\n\
-                     Message-ID: <{num}@example.org>\n\
-                     Chat-Version: 1.0\n\
-                     Date: Sun, 22 Mar 2022 19:37:57 +0000\n\
-                     \n\
-                     hello\n"
-            )
-            .as_bytes(),
-            false,
-        )
-        .await?;
-        Ok(())
-    }
+    let mut tcm = TestContextManager::new();
+    let t = tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let charlie = &tcm.charlie().await;
+    let dom = &tcm.dom().await;
 
     // receive some messages in archived+muted chats
-    msg_from(&t, "bob", 1).await?;
+    tcm.send_recv(bob, &t, "hello").await;
     let bob_chat_id = t.get_last_msg().await.get_chat_id();
     bob_chat_id.accept(&t).await?;
     set_muted(&t, bob_chat_id, MuteDuration::Forever).await?;
@@ -1461,29 +1433,29 @@ async fn test_archive_fresh_msgs() -> Result<()> {
         .await?;
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 0);
 
-    msg_from(&t, "bob", 2).await?;
+    tcm.send_recv(bob, &t, "hello").await;
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 1);
 
-    msg_from(&t, "bob", 3).await?;
+    tcm.send_recv(bob, &t, "hello").await;
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 1);
 
-    msg_from(&t, "claire", 4).await?;
-    let claire_chat_id = t.get_last_msg().await.get_chat_id();
-    claire_chat_id.accept(&t).await?;
-    set_muted(&t, claire_chat_id, MuteDuration::Forever).await?;
-    claire_chat_id
+    tcm.send_recv(charlie, &t, "hello").await;
+    let charlie_chat_id = t.get_last_msg().await.get_chat_id();
+    charlie_chat_id.accept(&t).await?;
+    set_muted(&t, charlie_chat_id, MuteDuration::Forever).await?;
+    charlie_chat_id
         .set_visibility(&t, ChatVisibility::Archived)
         .await?;
-    msg_from(&t, "claire", 5).await?;
-    msg_from(&t, "claire", 6).await?;
-    msg_from(&t, "claire", 7).await?;
+    tcm.send_recv(charlie, &t, "hello").await;
+    tcm.send_recv(charlie, &t, "hello").await;
+    tcm.send_recv(charlie, &t, "hello").await;
     assert_eq!(bob_chat_id.get_fresh_msg_cnt(&t).await?, 2);
-    assert_eq!(claire_chat_id.get_fresh_msg_cnt(&t).await?, 3);
+    assert_eq!(charlie_chat_id.get_fresh_msg_cnt(&t).await?, 3);
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 2);
 
     // mark one of the archived+muted chats as noticed: check that the archive-link counter is changed as well
     t.evtracker.clear_events();
-    marknoticed_chat(&t, claire_chat_id).await?;
+    marknoticed_chat(&t, charlie_chat_id).await?;
     let ev = t
         .evtracker
         .get_matching(|ev| {
@@ -1504,28 +1476,28 @@ async fn test_archive_fresh_msgs() -> Result<()> {
         }
     );
     assert_eq!(bob_chat_id.get_fresh_msg_cnt(&t).await?, 2);
-    assert_eq!(claire_chat_id.get_fresh_msg_cnt(&t).await?, 0);
+    assert_eq!(charlie_chat_id.get_fresh_msg_cnt(&t).await?, 0);
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 1);
 
     // receive some more messages
-    msg_from(&t, "claire", 8).await?;
+    tcm.send_recv(charlie, &t, "hello").await;
     assert_eq!(bob_chat_id.get_fresh_msg_cnt(&t).await?, 2);
-    assert_eq!(claire_chat_id.get_fresh_msg_cnt(&t).await?, 1);
+    assert_eq!(charlie_chat_id.get_fresh_msg_cnt(&t).await?, 1);
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 2);
     assert_eq!(t.get_fresh_msgs().await?.len(), 0);
 
-    msg_from(&t, "dave", 9).await?;
-    let dave_chat_id = t.get_last_msg().await.get_chat_id();
-    dave_chat_id.accept(&t).await?;
-    assert_eq!(dave_chat_id.get_fresh_msg_cnt(&t).await?, 1);
+    tcm.send_recv(dom, &t, "hello").await;
+    let dom_chat_id = t.get_last_msg().await.get_chat_id();
+    dom_chat_id.accept(&t).await?;
+    assert_eq!(dom_chat_id.get_fresh_msg_cnt(&t).await?, 1);
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 2);
     assert_eq!(t.get_fresh_msgs().await?.len(), 1);
 
     // mark the archived-link as noticed: check that the real chats are noticed as well
     marknoticed_chat(&t, ChatId::ARCHIVED_LINK).await?;
     assert_eq!(bob_chat_id.get_fresh_msg_cnt(&t).await?, 0);
-    assert_eq!(claire_chat_id.get_fresh_msg_cnt(&t).await?, 0);
-    assert_eq!(dave_chat_id.get_fresh_msg_cnt(&t).await?, 1);
+    assert_eq!(charlie_chat_id.get_fresh_msg_cnt(&t).await?, 0);
+    assert_eq!(dom_chat_id.get_fresh_msg_cnt(&t).await?, 1);
     assert_eq!(ChatId::ARCHIVED_LINK.get_fresh_msg_cnt(&t).await?, 0);
     assert_eq!(t.get_fresh_msgs().await?.len(), 1);
 
@@ -1847,6 +1819,7 @@ async fn test_add_info_msg_with_cmd() -> Result<()> {
         None,
         None,
         None,
+        None,
     )
     .await?;
 
@@ -1966,24 +1939,14 @@ async fn test_marknoticed_chat() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_contact_request_fresh_messages() -> Result<()> {
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await?;
+    let mut tcm = TestContextManager::new();
+    let t = tcm.alice().await;
+    let bob = &tcm.bob().await;
 
     let chats = Chatlist::try_load(&t, 0, None, None).await?;
     assert_eq!(chats.len(), 0);
 
-    receive_imf(
-        &t,
-        b"From: bob@example.org\n\
-                 To: alice@example.org\n\
-                 Message-ID: <1@example.org>\n\
-                 Chat-Version: 1.0\n\
-                 Date: Sun, 22 Mar 2021 19:37:57 +0000\n\
-                 \n\
-                 hello\n",
-        false,
-    )
-    .await?;
+    tcm.send_recv(bob, &t, "hello").await;
 
     let chats = Chatlist::try_load(&t, 0, None, None).await?;
     assert_eq!(chats.len(), 1);
@@ -1994,11 +1957,11 @@ async fn test_contact_request_fresh_messages() -> Result<()> {
             .unwrap()
             .is_contact_request()
     );
-    assert_eq!(chat_id.get_msg_cnt(&t).await?, 1);
+    assert_eq!(chat_id.get_msg_cnt(&t).await?, E2EE_INFO_MSGS + 1);
     assert_eq!(chat_id.get_fresh_msg_cnt(&t).await?, 1);
     let msgs = get_chat_msgs(&t, chat_id).await?;
-    assert_eq!(msgs.len(), 1);
-    let msg_id = match msgs.first().unwrap() {
+    assert_eq!(msgs.len(), E2EE_INFO_MSGS + 1);
+    let msg_id = match msgs.last().unwrap() {
         ChatItem::Message { msg_id } => *msg_id,
         _ => MsgId::new_unset(),
     };
@@ -2061,52 +2024,45 @@ async fn test_contact_request_archive() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_classic_email_chat() -> Result<()> {
-    let alice = TestContext::new_alice().await;
-    alice.allow_unencrypted().await?;
-
-    // Alice receives a classic (non-chat) message from Bob.
-    receive_imf(
-        &alice,
-        b"From: bob@example.org\n\
-                 To: alice@example.org\n\
-                 Message-ID: <1@example.org>\n\
-                 Date: Sun, 22 Mar 2021 19:37:57 +0000\n\
-                 \n\
-                 hello\n",
-        false,
-    )
-    .await?;
-
-    let msg = alice.get_last_msg().await;
-    let chat_id = msg.chat_id;
-    assert_eq!(chat_id.get_fresh_msg_cnt(&alice).await?, 1);
-
-    let msgs = get_chat_msgs(&alice, chat_id).await?;
-    assert_eq!(msgs.len(), 1);
-
-    // Already received classic email should still be in the chat.
-    assert_eq!(chat_id.get_fresh_msg_cnt(&alice).await?, 1);
-
-    let msgs = get_chat_msgs(&alice, chat_id).await?;
-    assert_eq!(msgs.len(), 1);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_chat_get_color() -> Result<()> {
     let t = TestContext::new().await;
-    let chat_id = create_group_unencrypted(&t, "a chat").await?;
+    let chat_id = create_legacy_adhoc_group(&t, "a chat").await?;
     let color1 = Chat::load_from_db(&t, chat_id).await?.get_color(&t).await?;
     assert_eq!(color1, 0x6239dc);
 
     // upper-/lowercase makes a difference for the colors, these are different groups
     // (in contrast to email addresses, where upper-/lowercase is ignored in practise)
     let t = TestContext::new().await;
-    let chat_id = create_group_unencrypted(&t, "A CHAT").await?;
+    let chat_id = create_legacy_adhoc_group(&t, "A CHAT").await?;
     let color2 = Chat::load_from_db(&t, chat_id).await?.get_color(&t).await?;
     assert_ne!(color2, color1);
+    Ok(())
+}
+
+async fn create_legacy_adhoc_group(t: &TestContext, name: &str) -> Result<ChatId> {
+    let row_id = t
+        .sql
+        .insert(
+            "INSERT INTO chats (type, name, grpid) VALUES (?, ?, '')",
+            (Chattype::Group, name),
+        )
+        .await?;
+    Ok(ChatId::new(u32::try_from(row_id)?))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_group_needs_grpid() -> Result<()> {
+    let t = &TestContext::new_alice().await;
+    assert!(
+        create_group_ext(t, Nosync, "".to_string(), "foo")
+            .await
+            .is_err()
+    );
+    assert!(
+        ChatId::create_multiuser_record(t, Chattype::Group, "", "foo", Blocked::Not, None, time())
+            .await
+            .is_err()
+    );
     Ok(())
 }
 
@@ -2132,7 +2088,7 @@ async fn test_sticker(filename: &str, bytes: &[u8], w: i32, h: i32) -> Result<()
     tokio::fs::write(&file, bytes).await?;
 
     let mut msg = Message::new(Viewtype::Sticker);
-    msg.set_file_and_deduplicate(&alice, &file, Some(filename), None)?;
+    msg.set_file_and_deduplicate(&alice, &file, Some(filename))?;
 
     let sent_msg = alice.send_msg(alice_chat.id, &mut msg).await;
 
@@ -2208,7 +2164,7 @@ async fn test_sticker_no_heuristics() {
 
     // Send a sticker.
     let mut msg = Message::new(Viewtype::Sticker);
-    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"), None)
+    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"))
         .unwrap();
     let file = msg.get_file(alice).unwrap();
     let sent_msg = alice.send_msg(alice_chat.id, &mut msg).await;
@@ -2217,7 +2173,7 @@ async fn test_sticker_no_heuristics() {
 
     // Send a sticker reusing the file.
     let mut msg = Message::new(Viewtype::Sticker);
-    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"), None)
+    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"))
         .unwrap();
     let sent_msg = alice.send_msg(alice_chat.id, &mut msg).await;
     let msg = bob.recv_msg(&sent_msg).await;
@@ -2225,7 +2181,7 @@ async fn test_sticker_no_heuristics() {
 
     // Set sticker as a draft, then send it.
     let mut msg = Message::new(Viewtype::Sticker);
-    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"), None)
+    msg.set_file_and_deduplicate(alice, &file, Some("sticker.jpg"))
         .unwrap();
     alice_chat
         .id
@@ -2252,7 +2208,7 @@ async fn test_sticker_forward() -> Result<()> {
     let file = alice.get_blobdir().join(file_name);
     tokio::fs::write(&file, bytes).await?;
     let mut msg = Message::new(Viewtype::Sticker);
-    msg.set_file_and_deduplicate(&alice, &file, Some("sticker.jpg"), None)?;
+    msg.set_file_and_deduplicate(&alice, &file, Some("sticker.jpg"))?;
 
     // send sticker to bob
     let sent_msg = alice.send_msg(alice_chat.get_id(), &mut msg).await;
@@ -2722,30 +2678,6 @@ async fn test_forward_from_saved_to_saved() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_forward_encrypted_to_unencrypted() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-    let bob = &tcm.bob().await;
-    let charlie = &tcm.charlie().await;
-    bob.allow_unencrypted().await?;
-
-    let txt = "This should be encrypted";
-    let sent = alice.send_text(alice.create_chat(bob).await.id, txt).await;
-    let msg = bob.recv_msg(&sent).await;
-    assert_eq!(msg.text, txt);
-    assert!(msg.get_showpadlock());
-
-    let unencrypted_chat = bob.create_email_chat(charlie).await;
-    forward_msgs(bob, &[msg.id], unencrypted_chat.id).await?;
-    let msg2 = bob.get_last_msg().await;
-    assert_eq!(msg2.text, txt);
-    assert_ne!(msg.id, msg2.id);
-    assert!(!msg2.get_showpadlock());
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_save_from_saved_to_saved_failing() -> Result<()> {
     let alice = TestContext::new_alice().await;
     let bob = TestContext::new_bob().await;
@@ -2964,24 +2896,26 @@ async fn test_resend_long_message() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_can_send_group() -> Result<()> {
-    let alice = TestContext::new_alice().await;
-    let bob = Contact::create(&alice, "", "bob@f.br").await?;
-    let chat_id = ChatId::create_for_contact(&alice, bob).await?;
-    let chat = Chat::load_from_db(&alice, chat_id).await?;
-    assert!(chat.can_send(&alice).await?);
-    let chat_id = create_group(&alice, "foo").await?;
+    let mut tcm = TestContextManager::new();
+    let alice = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+
+    let chat = alice.create_chat(bob).await;
+    assert!(chat.can_send(alice).await?);
+
+    let chat_id = create_group(alice, "foo").await?;
     assert_eq!(
-        Chat::load_from_db(&alice, chat_id)
+        Chat::load_from_db(alice, chat_id)
             .await?
-            .can_send(&alice)
+            .can_send(alice)
             .await?,
         true
     );
-    remove_contact_from_chat(&alice, chat_id, ContactId::SELF).await?;
+    remove_contact_from_chat(alice, chat_id, ContactId::SELF).await?;
     assert_eq!(
-        Chat::load_from_db(&alice, chat_id)
+        Chat::load_from_db(alice, chat_id)
             .await?
-            .can_send(&alice)
+            .can_send(alice)
             .await?,
         false
     );
@@ -3269,7 +3203,7 @@ async fn test_get_broadcast_msgs_to_resend() -> Result<()> {
     let to_resend = get_broadcast_msgs_to_resend(alice, chat_id).await?;
     assert_eq!(to_resend.len(), 0);
 
-    // Alice sends 5 messsage to the channel, all of them will be resent
+    // Alice sends 5 messages to the channel, all of them will be resent
     let mut msg_ids = Vec::new(); // oldest is first
     for i in 0..5 {
         let msg_id = send_text_msg(alice, chat_id, format!("message {i}")).await?;
@@ -3281,7 +3215,7 @@ async fn test_get_broadcast_msgs_to_resend() -> Result<()> {
         assert!(to_resend.contains(msg_id));
     }
 
-    // If Alice has 50 messags in the channel, only the 10 newest will be resent
+    // If Alice has 50 messages in the channel, only the 10 newest will be resent
     for i in 5..50 {
         let msg_id = send_text_msg(alice, chat_id, format!("message {i}")).await?;
         msg_ids.push(msg_id);
@@ -3378,7 +3312,7 @@ async fn test_broadcast_resend_to_new_member() -> Result<()> {
                 .decryption_error
                 .is_some()
         );
-        bob.recv_msg_trash(&resent_msg).await;
+        bob.recv_msg_ignored(&resent_msg).await;
         bob.assert_warn("missing key").await;
         bob.assert_warn("missing key").await;
         bob.assert_warn("unencrypted message").await;
@@ -4188,7 +4122,7 @@ async fn test_leave_broadcast_multidevice() -> Result<()> {
     assert_eq!(rcvd.param.get_cmd(), SystemMessage::MemberAddedToGroup);
 
     tcm.section("Bob's second device also receives these messages");
-    bob1.recv_msg_trash(&vc_pubkey).await;
+    bob1.recv_msg_ignored(&vc_pubkey).await;
     bob1.assert_warn("decryption failed").await;
     bob1.assert_warn("unencrypted message").await;
     bob1.recv_msg_trash(&request_with_auth).await;
@@ -4326,7 +4260,6 @@ async fn test_only_broadcast_owner_can_send_2() -> Result<()> {
     tcm.section("Now, Alice's fingerprint changes");
 
     alice.sql.execute("DELETE FROM keypairs", ()).await?;
-    *alice.self_public_key.lock().await = None;
     alice
         .sql
         .execute("DELETE FROM config WHERE keyname='key_id'", ())
@@ -4454,7 +4387,7 @@ async fn test_encrypt_decrypt_broadcast() -> Result<()> {
     assert_eq!(rcvd.text, "Symmetrically encrypted message");
 
     tcm.section("If Bob doesn't know the secret, he can't decrypt the message");
-    bob_without_secret.recv_msg_trash(&sent).await;
+    bob_without_secret.recv_msg_ignored(&sent).await;
     bob_without_secret
         .assert_warn("Could not find symmetric secret for session key")
         .await;
@@ -4543,12 +4476,6 @@ async fn test_chat_get_encryption_info() -> Result<()> {
          65F1 DB18 B18C BCF7 0487"
     );
 
-    let email_chat = alice.create_email_chat(bob).await;
-    assert_eq!(
-        email_chat.id.get_encryption_info(alice).await?,
-        "No encryption."
-    );
-
     alice.sql.execute("DELETE FROM public_keys", ()).await?;
     assert_eq!(
         chat_id.get_encryption_info(alice).await?,
@@ -4623,7 +4550,7 @@ async fn test_get_chat_media() -> Result<()> {
         let file = t.get_blobdir().join(name);
         tokio::fs::write(&file, bytes).await?;
         let mut msg = Message::new(msg_type);
-        msg.set_file_and_deduplicate(t, &file, Some(name), None)?;
+        msg.set_file_and_deduplicate(t, &file, Some(name))?;
         send_msg(t, chat_id, &mut msg).await
     }
 
@@ -4775,7 +4702,6 @@ async fn test_get_chat_media_webxdc_order() -> Result<()> {
         &alice,
         "test1.xdc",
         include_bytes!("../../test-data/webxdc/minimal.xdc"),
-        None,
     )?;
     let instance1_id = send_msg(&alice, chat.id, &mut instance1).await?;
 
@@ -4784,7 +4710,6 @@ async fn test_get_chat_media_webxdc_order() -> Result<()> {
         &alice,
         "test2.xdc",
         include_bytes!("../../test-data/webxdc/minimal.xdc"),
-        None,
     )?;
     let instance2_id = send_msg(&alice, chat.id, &mut instance2).await?;
 
@@ -4829,7 +4754,7 @@ async fn test_blob_renaming() -> Result<()> {
     let file = alice.get_blobdir().join("harmless_file.\u{202e}txt.exe");
     fs::write(&file, "aaa").await?;
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_and_deduplicate(&alice, &file, Some("harmless_file.\u{202e}txt.exe"), None)?;
+    msg.set_file_and_deduplicate(&alice, &file, Some("harmless_file.\u{202e}txt.exe"))?;
     let msg = bob.recv_msg(&alice.send_msg(chat_id, &mut msg).await).await;
 
     // the file bob receives should not contain BIDI-control characters
@@ -5032,53 +4957,6 @@ async fn test_sync_delete_chat() -> Result<()> {
         .evtracker
         .get_matching(|evt| matches!(evt, EventType::ChatDeleted { .. }))
         .await;
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_sync_adhoc_grp() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice0 = &tcm.alice().await;
-    let alice1 = &tcm.alice().await;
-    for a in [alice0, alice1] {
-        a.set_config_bool(Config::SyncMsgs, true).await?;
-        a.allow_unencrypted().await?;
-    }
-
-    let mut chat_ids = Vec::new();
-    for a in [alice0, alice1] {
-        let msg = receive_imf(
-            a,
-            b"Subject: =?utf-8?q?Message_from_alice=40example=2Eorg?=\r\n\
-                    From: alice@example.org\r\n\
-                    To: <bob@example.net>, <fiona@example.org> \r\n\
-                    Date: Mon, 2 Dec 2023 16:59:39 +0000\r\n\
-                    Message-ID: <Mr.alices_original_mail@example.org>\r\n\
-                    Chat-Version: 1.0\r\n\
-                    \r\n\
-                    hi\r\n",
-            false,
-        )
-        .await?
-        .unwrap();
-        chat_ids.push(msg.chat_id);
-    }
-    let chat1 = Chat::load_from_db(alice1, chat_ids[1]).await?;
-    assert_eq!(chat1.typ, Chattype::Group);
-    assert!(chat1.grpid.is_empty());
-
-    // Test synchronisation on chat blocking because it causes chat deletion currently and thus
-    // requires generating a sync message in advance.
-    chat_ids[0].block(alice0).await?;
-    sync(alice0, alice1).await;
-    assert!(Chat::load_from_db(alice1, chat_ids[1]).await.is_err());
-    assert!(
-        !alice1
-            .sql
-            .exists("SELECT COUNT(*) FROM chats WHERE id=?", (chat_ids[1],))
-            .await?
-    );
 
     Ok(())
 }
@@ -5511,7 +5389,7 @@ async fn test_jpeg_with_png_ext() -> Result<()> {
     let file = alice.get_blobdir().join("screenshot.png");
     tokio::fs::write(&file, bytes).await?;
     let mut msg = Message::new(Viewtype::Image);
-    msg.set_file_and_deduplicate(&alice, &file, Some("screenshot.png"), None)?;
+    msg.set_file_and_deduplicate(&alice, &file, Some("screenshot.png"))?;
 
     let alice_chat = alice.create_chat(&bob).await;
     let sent_msg = alice.send_msg(alice_chat.get_id(), &mut msg).await;
@@ -5533,7 +5411,7 @@ async fn test_nonimage_with_png_ext() -> Result<()> {
     for vt in [Viewtype::Image, Viewtype::File] {
         tokio::fs::write(&file, bytes).await?;
         let mut msg = Message::new(vt);
-        msg.set_file_and_deduplicate(alice, &file, Some("screenshot.png"), None)?;
+        msg.set_file_and_deduplicate(alice, &file, Some("screenshot.png"))?;
         let sent_msg = alice.send_msg(alice_chat.get_id(), &mut msg).await;
         assert_eq!(msg.viewtype, Viewtype::File);
         assert_eq!(msg.get_filemime().unwrap(), "application/octet-stream");
@@ -6115,12 +5993,17 @@ async fn test_restore_backup_after_60_days() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_single_chat_no_group_member_timestamps() {
-    let t = TestContext::new_alice().await;
-    t.allow_unencrypted().await.unwrap();
-    let chat = t.create_chat_with_contact("bob", "bob@example.com").await;
+    let mut tcm = TestContextManager::new();
+    let t = &tcm.alice().await;
+    let bob = &tcm.bob().await;
+    let chat = t.create_chat(bob).await;
     let sent = t.send_text(chat.id, "Hi!").await;
-    let payload = sent.payload;
-    assert!(!payload.contains("Chat-Group-Member-Timestamps:"));
+    let parsed = bob.parse_msg(&sent).await;
+    assert_eq!(
+        parsed.header_exists(HeaderDef::ChatGroupMemberTimestamps),
+        false
+    );
+    assert!(!parsed.decoded_data_contains("Chat-Group-Member-Timestamps:"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6237,7 +6120,7 @@ async fn test_receive_edit_request_after_removal() -> Result<()> {
     let bob = &tcm.bob().await;
     let alice_chat = alice.create_chat(bob).await;
 
-    // Alice sends a messag with typos, followed by a correction message
+    // Alice sends a message with typos, followed by a correction message
     let sent1 = alice.send_text(alice_chat.id, "zext me in delra.cat").await;
     let alice_msg = sent1.load_from_db().await;
     send_edit_request(alice, alice_msg.id, "Text me on Delta.Chat".to_string()).await?;
@@ -6301,7 +6184,7 @@ async fn test_cannot_send_edit_request() -> Result<()> {
             .is_err()
     );
 
-    // If not text was given initally, there is nothing to edit
+    // If not text was given initially, there is nothing to edit
     // (this also avoids complexity in UI element changes; focus is typos and rewordings)
     let mut msg = Message::new(Viewtype::File);
     msg.make_vcard(alice, &[ContactId::SELF]).await?;
@@ -6370,26 +6253,6 @@ async fn test_send_delete_request() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_send_delete_request_no_encryption() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-    let bob = &tcm.bob().await;
-    alice.allow_unencrypted().await?;
-    let alice_chat = alice.create_email_chat(bob).await;
-
-    // Alice sends a message, then tries to send a deletion request which fails.
-    let sent1 = alice.send_text(alice_chat.id, "wtf").await;
-    assert!(
-        message::delete_msgs_ext(alice, &[sent1.sender_msg_id], true)
-            .await
-            .is_err()
-    );
-    sent1.load_from_db().await;
-    assert_eq!(alice_chat.id.get_msg_cnt(alice).await?, 1);
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_forward_msgs_2ctx() -> Result<()> {
     let mut tcm = TestContextManager::new();
     let alice = &tcm.alice().await;
@@ -6447,7 +6310,7 @@ async fn test_forward_msgs_2ctx_with_file() -> Result<()> {
     tokio::fs::write(&file, file_bytes).await?;
 
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_and_deduplicate(alice, &file, Some("test.txt"), Some("text/plain"))?;
+    msg.set_file_and_deduplicate(alice, &file, Some("test.txt"))?;
     msg.set_text("Here's a file".to_string());
 
     alice.send_msg(alice_self_chat.id, &mut msg).await;
@@ -6495,7 +6358,7 @@ async fn test_forward_msgs_2ctx_missing_blob() -> Result<()> {
     tokio::fs::write(&file, file_bytes).await?;
 
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_and_deduplicate(alice, &file, Some("test.txt"), Some("text/plain"))?;
+    msg.set_file_and_deduplicate(alice, &file, Some("test.txt"))?;
     msg.set_text("File message".to_string());
 
     alice.send_msg(alice_self_chat.id, &mut msg).await;
@@ -6586,73 +6449,6 @@ async fn test_no_address_contacts_in_group_chats() -> Result<()> {
     Ok(())
 }
 
-/// Tests that key-contacts cannot be added to ad hoc groups.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_no_key_contacts_in_adhoc_chats() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-    let bob = &tcm.bob().await;
-    let charlie = &tcm.charlie().await;
-    alice.allow_unencrypted().await?;
-
-    let chat_id = receive_imf(
-        alice,
-        b"Subject: Email thread\r\n\
-          From: alice@example.org\r\n\
-          To: Bob <bob@example.net>, Fiona <fiona@example.net>\r\n\
-          Date: Mon, 2 Dec 2023 16:59:39 +0000\r\n\
-          Message-ID: <alice-mail@example.org>\r\n\
-          \r\n\
-          Starting a new thread\r\n",
-        false,
-    )
-    .await?
-    .unwrap()
-    .chat_id;
-
-    let bob_address_contact_id = alice.add_or_lookup_address_contact_id(bob).await;
-    let charlie_key_contact_id = alice.add_or_lookup_contact_id(charlie).await;
-
-    // Address-contact should be added successfully.
-    add_contact_to_chat(alice, chat_id, bob_address_contact_id).await?;
-
-    // Adding key-contact should fail.
-    let res = add_contact_to_chat(alice, chat_id, charlie_key_contact_id).await;
-    assert!(res.is_err());
-
-    Ok(())
-}
-
-/// Tests that key-contacts cannot be added to an unencrypted (ad hoc) group and the group and
-/// messages report that they are unencrypted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_create_unencrypted_group_chat() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-    alice.allow_unencrypted().await?;
-    let bob = &tcm.bob().await;
-    let charlie = &tcm.charlie().await;
-
-    let chat_id = create_group_unencrypted(alice, "Group chat").await?;
-    let bob_key_contact_id = alice.add_or_lookup_contact_id(bob).await;
-    let charlie_address_contact_id = alice.add_or_lookup_address_contact_id(charlie).await;
-
-    let res = add_contact_to_chat(alice, chat_id, bob_key_contact_id).await;
-    assert!(res.is_err());
-
-    add_contact_to_chat(alice, chat_id, charlie_address_contact_id).await?;
-    alice
-        .assert_warn("No good message identifying the chat found")
-        .await;
-
-    let chat = Chat::load_from_db(alice, chat_id).await?;
-    assert!(!chat.is_encrypted(alice).await?);
-    let sent_msg = alice.send_text(chat_id, "Hello").await;
-    let msg = Message::load_from_db(alice, sent_msg.sender_msg_id).await?;
-    assert!(!msg.get_showpadlock());
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_create_group_invalid_name() -> Result<()> {
     let mut tcm = TestContextManager::new();
@@ -6661,38 +6457,6 @@ async fn test_create_group_invalid_name() -> Result<()> {
     let chat = Chat::load_from_db(alice, chat_id).await?;
     assert_eq!(chat.get_name(), "…");
     alice.assert_error("Invalid chat name").await;
-    Ok(())
-}
-
-/// Tests that avatar cannot be set in ad hoc groups.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_no_avatar_in_adhoc_chats() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-
-    let chat_id = receive_imf(
-        alice,
-        b"Subject: Email thread\r\n\
-          From: alice@example.org\r\n\
-          To: Bob <bob@example.net>, Fiona <fiona@example.net>\r\n\
-          Date: Mon, 2 Dec 2023 16:59:39 +0000\r\n\
-          Message-ID: <alice-mail@example.org>\r\n\
-          \r\n\
-          Starting a new thread\r\n",
-        false,
-    )
-    .await?
-    .unwrap()
-    .chat_id;
-    alice.assert_warn("unencrypted message").await;
-
-    // Test that setting avatar in ad hoc group is not possible.
-    let file = alice.dir.path().join("avatar.png");
-    let bytes = include_bytes!("../../test-data/image/avatar64x64.png");
-    tokio::fs::write(&file, bytes).await?;
-    let res = set_chat_profile_image(alice, chat_id, file.to_str().unwrap()).await;
-    assert!(res.is_err());
-
     Ok(())
 }
 

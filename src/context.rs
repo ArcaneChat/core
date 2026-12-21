@@ -10,19 +10,18 @@ use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
 use async_channel::{self as channel, Receiver, Sender};
-use pgp::composed::SignedPublicKey;
 use ratelimit::Ratelimit;
 use tokio::sync::{Mutex, Notify, RwLock};
 
-use crate::chat::{ChatId, get_chat_cnt};
+use crate::chat::{self, ChatId, get_chat_cnt};
 use crate::config::Config;
 use crate::constants::{self, DC_VERSION_STR};
 use crate::contact::{Contact, ContactId};
 use crate::events::{Event, EventEmitter, EventType, Events};
 use crate::imap::ServerMetadata;
-use crate::log::warn;
+use crate::log::{LogExt, warn};
 use crate::logged_debug_assert;
-use crate::message::{self, MessageState, MsgId};
+use crate::message::{self, Message, MessageState, MsgId};
 use crate::net::tls::{SpkiHashStore, TlsSessionStore};
 use crate::peer_channels::Iroh;
 use crate::push::PushSubscriber;
@@ -247,7 +246,7 @@ pub struct InnerContext {
     pub(crate) scheduler: SchedulerState,
     pub(crate) ratelimit: RwLock<Ratelimit>,
 
-    /// Recently loaded quota information for each trasnport, if any.
+    /// Recently loaded quota information for each transport, if any.
     /// If quota was never tried to load, then the transport doesn't have an entry in the BTreeMap.
     pub(crate) quota: RwLock<BTreeMap<u32, QuotaInfo>>,
 
@@ -312,13 +311,6 @@ pub struct InnerContext {
     /// tokio::sync::OnceCell would be possible to use, but overkill for our usecase;
     /// the standard library's OnceLock is enough, and it's a lot smaller in memory.
     pub(crate) self_fingerprint: OnceLock<String>,
-
-    /// OpenPGP certificate aka Transferrable Public Key.
-    ///
-    /// It is generated on first use from the secret key stored in the database.
-    ///
-    /// Mutex is also held while generating the key to avoid generating the key twice.
-    pub(crate) self_public_key: Mutex<Option<SignedPublicKey>>,
 
     /// `Connectivity` values for the relays, unordered. Used to compute the aggregate connectivity,
     /// see [`Context::get_connectivity()`].
@@ -428,7 +420,30 @@ impl Context {
     #[deprecated(since = "TBD")]
     pub async fn open(&self, passphrase: String) -> Result<bool> {
         if self.sql.check_passphrase(passphrase.clone()).await? {
+            let encrypted = !passphrase.is_empty();
             self.sql.open(self, passphrase).await?;
+            if encrypted {
+                let mut msg = Message::new_text(
+                    "⚠️ This profile uses experimental database encryption \
+                     that is no longer supported. The next version of Delta Chat will not open it.\n\n\
+                     👉 To keep your chats:\n\n\
+                     - Export a backup via \"Settings / Chats / Export Backup\"\n\n\
+                     - In the profile switcher, choose \"Add Profile / I Already Have a Profile / Restore from Backup\" and select the backup\n\n\
+                     - Only if this was successful, delete the old profile"
+                        .to_string(),
+                );
+                let important = true; // Show a notification to the user
+                chat::add_device_msg_with_importance(
+                    self,
+                    Some("encrypted-db-unsupported"),
+                    Some(&mut msg),
+                    important,
+                    time(),
+                )
+                .await
+                .log_err(self)
+                .ok();
+            }
             Ok(true)
         } else {
             Ok(false)
@@ -499,7 +514,6 @@ impl Context {
             spki_hash_store: SpkiHashStore::new(),
             iroh: Arc::new(RwLock::new(None)),
             self_fingerprint: OnceLock::new(),
-            self_public_key: Mutex::new(None),
             connectivities: parking_lot::Mutex::new(Vec::new()),
             next_keyupdate_check: AtomicI64::new(0),
         };
@@ -984,12 +998,6 @@ impl Context {
             self.get_config_bool(Config::TeamProfile).await?.to_string(),
         );
         res.insert(
-            "force_encryption",
-            self.get_config_bool(Config::ForceEncryption)
-                .await?
-                .to_string(),
-        );
-        res.insert(
             "last_autorelay",
             self.get_config_i64(Config::LastAutorelay)
                 .await?
@@ -1014,6 +1022,16 @@ impl Context {
         res.insert(
             "keyupdate_debounce",
             self.get_config_int(Config::KeyupdateDebounce)
+                .await?
+                .to_string(),
+        );
+        res.insert(
+            "autocrypt2",
+            self.get_config_bool(Config::Autocrypt2).await?.to_string(),
+        );
+        res.insert(
+            "last_autocrypt2_housekeeping",
+            self.get_config_i64(Config::LastAutocrypt2Housekeeping)
                 .await?
                 .to_string(),
         );

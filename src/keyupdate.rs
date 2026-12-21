@@ -41,7 +41,7 @@ use crate::context::Context;
 use crate::key::{DcKey, SignedPublicKey};
 use crate::log::warn;
 use crate::mimefactory::keyupdate_message;
-use crate::pgp::{pubkey_can_encrypt, relay_addrs};
+use crate::pgp::{pgp_time, pubkey_can_encrypt, relay_addrs};
 use crate::smtp::insert_into_smtp;
 use crate::tools::{create_outgoing_rfc724_mid, time};
 
@@ -52,7 +52,7 @@ const KEYUPDATE_CHUNK_CONTACTS: usize = 200;
 const KEYUPDATE_MAX_SILENCE: i64 = 3 * 365 * 24 * 3600;
 
 /// Upper bound on the contacts informed after a relay list change, keeping the freshest.
-const KEYUPDATE_MAX_RECIPIENTS: usize = 5000;
+const KEYUPDATE_MAX_RECIPIENTS: u32 = 5000;
 
 /// A contact to inform: the relays to reach them at, and the key to encrypt to.
 struct KeyupdateRecipient {
@@ -63,7 +63,7 @@ struct KeyupdateRecipient {
 /// Returns at most `max_recipients` key-contacts to inform.
 async fn keyupdate_recipients(
     context: &Context,
-    max_recipients: usize,
+    max_recipients: u32,
 ) -> Result<Vec<KeyupdateRecipient>> {
     // Single chat contacts only become keyupdate recipient candidates
     // if we have a record of a sent message or `last_seen` is not 0.
@@ -126,7 +126,7 @@ async fn keyupdate_recipients(
                 continue;
             }
         };
-        if !pubkey_can_encrypt(&public_key) {
+        if !pubkey_can_encrypt(pgp_time(), &public_key) {
             warn!(context, "Stored key for {addr:?} cannot be encrypted to.");
             continue;
         }

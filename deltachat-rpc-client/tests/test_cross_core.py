@@ -1,5 +1,8 @@
+import os
 import subprocess
 import time
+from email.utils import formatdate
+from pathlib import Path
 
 import pytest
 
@@ -16,7 +19,7 @@ def test_install_venv_and_use_other_core(tmp_path, get_core_python_env):
         assert dc.rpc.get_system_info()["deltachat_core_version"] == "v2.24.0"
 
 
-@pytest.mark.parametrize("version", ["2.24.0"])
+@pytest.mark.parametrize("version", ["2.50.0"])
 def test_qr_setup_contact(acf, alice_and_remote_bob, version) -> None:
     """Test other-core Bob profile can do securejoin with Alice on current core."""
     alice, alice_contact_bob, remote_eval = alice_and_remote_bob(version)
@@ -24,9 +27,6 @@ def test_qr_setup_contact(acf, alice_and_remote_bob, version) -> None:
     qr_code = alice.get_qr_code()
     remote_eval(f"bob.secure_join({qr_code!r})")
     alice.wait_for_securejoin_inviter_success()
-
-    alice_contact_bob_snapshot = alice_contact_bob.get_snapshot()
-    assert alice_contact_bob_snapshot.e2ee_avail
 
     remote_eval("bob.wait_for_securejoin_joiner_success()")
 
@@ -43,7 +43,7 @@ def test_qr_setup_contact(acf, alice_and_remote_bob, version) -> None:
     alice2.wait_for_securejoin_inviter_success()
 
 
-@pytest.mark.parametrize("version", ["2.24.0"])
+@pytest.mark.parametrize("version", ["2.50.0"])
 def test_qr_setup_contact_multitransport(acf, alice_and_remote_bob, version) -> None:
     """Test other-core Bob profile can do securejoin with Alice on current core, with multiple transports."""
     alice, alice_contact_bob, remote_eval = alice_and_remote_bob(version)
@@ -55,9 +55,6 @@ def test_qr_setup_contact_multitransport(acf, alice_and_remote_bob, version) -> 
     remote_eval(f"bob.secure_join({qr_code!r})")
     alice.wait_for_securejoin_inviter_success()
 
-    alice_contact_bob_snapshot = alice_contact_bob.get_snapshot()
-    assert alice_contact_bob_snapshot.e2ee_avail
-
     remote_eval("bob.wait_for_securejoin_joiner_success()")
 
     # The old core still marks Alice as verified, so the handshake is unchanged on the wire.
@@ -66,7 +63,7 @@ def test_qr_setup_contact_multitransport(acf, alice_and_remote_bob, version) -> 
 
 def test_send_and_receive_message(alice_and_remote_bob) -> None:
     """Test other-core Bob profile can send a message to Alice on current core."""
-    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.23.0")
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.50.0")
 
     remote_eval("bob_contact_alice.create_chat().send_text('hello')")
 
@@ -74,9 +71,37 @@ def test_send_and_receive_message(alice_and_remote_bob) -> None:
     assert msg.get_snapshot().text == "hello"
 
 
+def test_send_attachment_to_old_core(alice_and_remote_bob, tmp_path) -> None:
+    """Test sending an attachment to old core."""
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.50.0")
+
+    data = os.urandom(100)
+    path = tmp_path / "data.bin"
+    path.write_bytes(data)
+    alice_chat = alice_contact_bob.create_chat()
+    alice_chat.send_file(str(path))
+    received_file = remote_eval("bob.wait_for_incoming_msg().get_snapshot().file")
+    received_data = Path(received_file).read_bytes()
+    assert received_data == data
+
+
+def test_send_attachment_from_old_core(alice_and_remote_bob, tmp_path) -> None:
+    """Test sending an attachment from old core."""
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.50.0")
+
+    data = os.urandom(100)
+    path = tmp_path / "data.bin"
+    path.write_bytes(data)
+    remote_eval("locals().update(bob_chat=bob_contact_alice.create_chat())")
+    remote_eval(f"bob_chat.send_file({str(path)!r})")
+    snapshot = alice.wait_for_incoming_msg().get_snapshot()
+    received_data = Path(snapshot.file).read_bytes()
+    assert received_data == data
+
+
 def test_old_core_mdn(alice_and_remote_bob) -> None:
     """Test that old core can send a read receipt that we can receive."""
-    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.23.0")
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.50.0")
 
     # Create chat with Alice so the message does not arrive as contact request.
     remote_eval("bob_contact_alice.create_chat()")
@@ -126,9 +151,9 @@ def test_old_device_delete_transport(acf, alice_and_remote_bob) -> None:
 
 
 @pytest.mark.parametrize("replace_relay", [False, True], ids=["add", "replace"])
-def test_keyupdate_against_core_2_48_march_2026(acf, alice_and_remote_bob, replace_relay):
+def test_keyupdate_against_core_2_50(acf, alice_and_remote_bob, replace_relay):
     """Test 2.48 Bob learns a relay change of Alice from a keyupdate, and is shown nothing."""
-    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.48.0")
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.50.0")
 
     def bob_sees():
         return remote_eval(
@@ -157,8 +182,6 @@ def test_keyupdate_against_core_2_48_march_2026(acf, alice_and_remote_bob, repla
         alice.delete_transport(old_addr)
     alice.bring_online()
 
-    # The 2.48 core has no encryption enforcement, but the keyupdate MDN without
-    # referenced message keeps it invisible; merging happens before the trashing.
     for _ in range(60):
         if new_addr in remote_eval("bob_contact_alice.get_encryption_info()"):
             break
@@ -173,6 +196,68 @@ def test_keyupdate_against_core_2_48_march_2026(acf, alice_and_remote_bob, repla
     if replace_relay:
         remote_eval("bob_contact_alice.create_chat().send_text('hello after replacement')")
         assert alice.wait_for_incoming_msg().get_snapshot().text == "hello after replacement"
+
+
+def test_upgrade_keeps_unencrypted_msgs_on_server(alice_and_remote_bob, direct_imap, request) -> None:
+    """Test that after an upgrade from an old core where `force_encryption` was off,
+    unencrypted messages downloaded before the upgrade are not deleted from the server.
+    Also, test that undecryptable messages are not deleted."""
+    alice, alice_contact_bob, remote_eval = alice_and_remote_bob("2.69.0")
+    alice_chat = alice_contact_bob.create_chat()
+    remote_eval("bob_contact_alice.create_chat()")
+    remote_eval("bob.set_config('force_encryption', '0')")
+    assert remote_eval("bob.get_config('bcc_self')") == "0"
+
+    bob_transport = remote_eval("bob.list_transports()[0]")
+    bob_imap = direct_imap(None, bob_transport["addr"], bob_transport["password"])
+
+    def server_message_ids():
+        bob_imap.select_folder("INBOX")
+        return {msg.obj["Message-ID"] for msg in bob_imap.get_all_messages()}
+
+    unencrypted_id = "<unencrypted@example.org>"
+    bob_imap.append(
+        "INBOX",
+        f"""
+        From: Charlie <charlie@example.org>
+        To: {bob_transport["addr"]}
+        Subject: Hello
+        Message-ID: {unencrypted_id}
+        Date: {formatdate()}
+        Content-Type: text/plain
+
+        Hello from another email app
+        """,
+    )
+    remote_eval("bob.wait_for_incoming_msg()")
+
+    # The old core deletes the encrypted message, but keeps the unencrypted one
+    alice_chat.send_text("before upgrade")
+    assert remote_eval("bob.wait_for_incoming_msg().get_snapshot().text") == "before upgrade"
+    remote_eval("bob.wait_for_event('ImapMessageDeleted')")
+    assert unencrypted_id in server_message_ids()
+
+    remote_eval("bob._rpc.close()")
+
+    # Bob upgrades Delta Chat,
+    # the unencrypted message should still not be deleted
+    with Rpc(accounts_dir=remote_eval.accounts_dir) as rpc:
+        [bob] = DeltaChat(rpc).get_all_accounts()
+        bob.start_io()
+
+        # Encrypted to a key that Bob doesn't have:
+        undecryptable_path = request.path.parent.parent.parent.joinpath(
+            "test-data/message/thunderbird_encrypted_unsigned.eml",
+        )
+        undecryptable_id = "<1e87b947-d7be-1ebd-e374-e22ebaa5e00a@example.net>"
+        bob_imap.conn.append(undecryptable_path.read_bytes(), "INBOX")
+
+        alice_chat.send_text("after upgrade")
+        assert bob.wait_for_incoming_msg().get_snapshot().text == "after upgrade"
+        bob.wait_for_event(EventType.IMAP_MESSAGE_DELETED)
+        bob._rpc.wait_for_all_work_done(bob.id)
+        assert unencrypted_id in server_message_ids()
+        assert undecryptable_id in server_message_ids()
 
 
 class LocalSide:
@@ -239,7 +324,7 @@ class RemoteSide:
         return self.remote_eval("bob.wait_for_incoming_msg().get_snapshot().text")
 
 
-@pytest.mark.parametrize("version", ["2.48.0"])
+@pytest.mark.parametrize("version", ["2.50.0"])
 @pytest.mark.parametrize("invite", ["contact", "group", "broadcast"])
 @pytest.mark.parametrize("remote_invites", [False, True], ids=["local-invites", "remote-invites"])
 def test_securejoin_invite(alice_and_remote_bob, version, invite, remote_invites):

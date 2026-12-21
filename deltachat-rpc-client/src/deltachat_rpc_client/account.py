@@ -17,6 +17,8 @@ if TYPE_CHECKING:
     from .deltachat import DeltaChat
     from .rpc import Rpc
 
+logger = logging.getLogger(__name__)
+
 
 @dataclass
 class Account:
@@ -38,11 +40,11 @@ class Account:
 
     def wait_for_realtime_data(self, msg_id: int) -> bytes:
         """Wait for the next realtime data received for the given webxdc message and return it."""
-        logging.info(f"account {self.id}: waiting for realtime data for msg {msg_id}")
+        logger.info(f"account {self.id}: waiting for realtime data for msg {msg_id}")
         while True:
             event = self.wait_for_event(EventType.WEBXDC_REALTIME_DATA)
             if event.msg_id == msg_id:
-                logging.info(f"account {self.id}: got realtime data for msg {msg_id}: {event.data[:20]}")
+                logger.info(f"account {self.id}: got realtime data for msg {msg_id}: {event.data[:20]}")
                 return bytes(event.data)
 
     def clear_all_events(self):
@@ -395,10 +397,6 @@ class Account:
         """
         return self._rpc.get_chat_securejoin_qr_code(self.id, None)
 
-    def get_qr_code_svg(self) -> tuple[str, str]:
-        """Get Setup-Contact QR code text and SVG."""
-        return self._rpc.get_chat_securejoin_qr_code_svg(self.id, None)
-
     def get_message_by_id(self, msg_id: int) -> Message:
         """Return the Message instance with the given ID."""
         return Message(self, msg_id)
@@ -492,16 +490,6 @@ class Account:
     def import_backup(self, path, passphrase: str = "") -> None:
         """Import backup."""
         self._rpc.import_backup(self.id, str(path), passphrase)
-
-    def export_self_keys(self, path) -> None:
-        """Export keys."""
-        passphrase = ""  # Setting passphrase is currently not supported.
-        self._rpc.export_self_keys(self.id, str(path), passphrase)
-
-    def import_self_keys(self, path) -> None:
-        """Import keys."""
-        passphrase = ""  # Importing passphrase-protected keys is currently not supported.
-        self._rpc.import_self_keys(self.id, str(path), passphrase)
 
     def ice_servers(self) -> list:
         """Return ICE servers for WebRTC configuration."""

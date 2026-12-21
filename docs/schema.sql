@@ -186,7 +186,7 @@ CREATE TABLE msgs (
     --
     -- For incoming messages, when a pre-message arrives,
     -- rfc724_mid is set to the Message-ID of the post-message,
-    -- and pre_rfc724_mid is set to the Message-ID of the arrived pre-messsage.
+    -- and pre_rfc724_mid is set to the Message-ID of the arrived pre-message.
     -- For other messages rfc724_mid is taken from the Message-ID
     -- and pre_rfc724_mid is set to empty string.
 
@@ -325,7 +325,7 @@ CREATE TABLE msgs (
     server_folder TEXT DEFAULT '', -- Deprecated column that was used before "imap" table, replaced by imap.folder
     server_uid INTEGER DEFAULT 0, -- Deprecated column that was used before "imap" table, replaced by imap.uid
 
-    -- Unused column formely used to mark the messages
+    -- Unused column formerly used to mark the messages
     -- that should be moved to the dedicated IMAP folder.
     -- It was replaced with imap.target, which is also now
     -- used only to mark the messages on IMAP for deletion.
@@ -581,6 +581,16 @@ CREATE TABLE msgs_status_updates (
     msg_id INTEGER,
     update_item TEXT DEFAULT '',
     uid TEXT UNIQUE,
+
+    -- Whether the update may be sent to others.
+    -- Not set for subscribers' updates received by the broadcast channel owner,
+    -- so that the owner does not relay them.
+    sendable INTEGER NOT NULL DEFAULT 1,
+
+    -- Whether the update was received rather than sent from this device.
+    -- Received updates are only sent along with a resent webxdc instance.
+    received INTEGER NOT NULL DEFAULT 0,
+
     FOREIGN KEY(msg_id) REFERENCES msgs(id) ON DELETE CASCADE
 );
 CREATE INDEX msgs_status_updates_index1 ON msgs_status_updates (msg_id);
@@ -602,7 +612,7 @@ CREATE TABLE iroh_gossip_peers (
 -- Storage for own private keys.
 -- Only one of the keys is used.
 --
--- In the past mulitple keys could be imported,
+-- In the past multiple keys could be imported,
 -- so this table can contain multiple keys for existing users.
 -- Used key is identified by the "key_id" config value.
 -- Other keys must never be used, even for decryption.
@@ -744,12 +754,22 @@ CREATE TABLE imap_sync (
 ) STRICT;
 CREATE INDEX imap_sync_index ON imap_sync(transport_id, folder);
 
+-- Large messages scheduled for download.
 CREATE TABLE download (
+    -- Message-ID of the message scheduled for download.
+    --
+    -- In most cases it is a message with Chat-Is-Post-Message header,
+    -- but may also be a large non-post-message that is automatically postponed
+    -- because it is larger than `download_limit` value in `config`.
     rfc724_mid TEXT PRIMARY KEY,
+
+    -- Deprecated since migration 145.
     msg_id INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
+-- Message-IDs of post-messages that are not downloaded yet.
 CREATE TABLE available_post_msgs (
+    -- Message-ID of a message with a Chat-Is-Post-Message header.
     rfc724_mid TEXT PRIMARY KEY
 ) STRICT;
 

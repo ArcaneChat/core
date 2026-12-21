@@ -26,7 +26,7 @@ async fn test_sending_pre_message() -> Result<()> {
         .await;
 
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_from_bytes(alice, "test.bin", &[0u8; 300_000], None)?;
+    msg.set_file_from_bytes(alice, "test.bin", &[0u8; 300_000])?;
     msg.set_text("test".to_owned());
 
     // assert that test attachment is bigger than limit
@@ -135,7 +135,7 @@ async fn test_selfavatar_and_autocrypt_gossip_goto_pre_message() -> Result<()> {
         .await;
 
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_from_bytes(alice, "test.bin", &[0u8; 300_000], None)?;
+    msg.set_file_from_bytes(alice, "test.bin", &[0u8; 300_000])?;
     msg.set_text("test".to_owned());
 
     // assert that test attachment is bigger than limit
@@ -179,39 +179,6 @@ async fn test_selfavatar_and_autocrypt_gossip_goto_pre_message() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_unencrypted_gets_no_pre_message() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = &tcm.alice().await;
-    alice.allow_unencrypted().await?;
-
-    let chat = alice
-        .create_chat_with_contact("example", "email@example.org")
-        .await;
-
-    let mut msg = Message::new(Viewtype::File);
-    msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 300_000], None)?;
-    msg.set_text("test".to_owned());
-
-    let msg_id = chat::send_msg(alice, chat.id, &mut msg).await?;
-    let smtp_rows = alice.get_smtp_rows_for_msg(msg_id).await;
-
-    assert_eq!(smtp_rows.len(), 1);
-    let message_bytes = smtp_rows
-        .first()
-        .expect("first element exists")
-        .payload
-        .as_bytes();
-    let message = mailparse::parse_mail(message_bytes)?;
-    assert!(
-        message
-            .headers
-            .get_first_header(HeaderDef::ChatIsPostMessage.get_headername())
-            .is_none(),
-    );
-    Ok(())
-}
-
 /// Tests that no pre message is sent for normal message
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_not_sending_pre_message_no_attachment() -> Result<()> {
@@ -249,7 +216,7 @@ async fn test_not_sending_pre_message_no_attachment() -> Result<()> {
         "no 'Chat-Post-Message-ID'-header should be present"
     );
 
-    // test that pre message is not send for large large text
+    // test that pre message is not send for large text
     let mut msg = Message::new(Viewtype::Text);
     let long_text = String::from_utf8(vec![b'a'; 300_000])?;
     assert!(long_text.len() > PRE_MSG_ATTACHMENT_SIZE_THRESHOLD.try_into().unwrap());
@@ -290,7 +257,7 @@ async fn test_not_sending_pre_message_for_small_attachment() -> Result<()> {
     let chat = alice.create_chat(bob).await;
 
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 100_000], None)?;
+    msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 100_000])?;
     msg.set_text("test".to_owned());
 
     // assert that test attachment is smaller than limit
@@ -337,7 +304,6 @@ async fn test_render_webxdc_status_update_object_range() -> Result<()> {
             &t,
             "minimal.xdc",
             include_bytes!("../../../test-data/webxdc/minimal.xdc"),
-            None,
         )?;
         let instance_msg_id = send_msg(&t, chat_id, &mut instance).await?;
         assert_eq!(instance.viewtype, Viewtype::Webxdc);

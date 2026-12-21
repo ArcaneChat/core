@@ -8,8 +8,7 @@ use crate::chat::{forward_msgs, save_msgs};
 use crate::chatlist::get_last_message_for_chat;
 use crate::download::{DownloadState, PRE_MSG_ATTACHMENT_SIZE_THRESHOLD};
 use crate::message::{Message, Viewtype};
-use crate::test_utils::TestContextManager;
-use crate::tests::pre_messages::util::send_large_file_message;
+use crate::test_utils::{TestContextManager, send_large_file_message};
 
 /// Test that forwarding Pre-Message should forward additional text to not be empty
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21,7 +20,7 @@ async fn test_forwarding_pre_message_empty_text() -> Result<()> {
 
     let pre_message = {
         let mut msg = Message::new(Viewtype::File);
-        msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 1_000_000], None)?;
+        msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 1_000_000])?;
         assert!(msg.get_filebytes(alice).await?.unwrap() > PRE_MSG_ATTACHMENT_SIZE_THRESHOLD);
         let msg_id = chat::send_msg(alice, alice_group_id, &mut msg).await?;
         let smtp_rows = alice.get_smtp_rows_for_msg(msg_id).await;
@@ -117,6 +116,22 @@ async fn test_receive_both() -> Result<()> {
     assert_eq!(msg.download_state(), DownloadState::Done);
     assert_eq!(msg.is_forwarded(), true);
     assert_eq!(msg.text, "test".to_owned());
+
+    tcm.section("forward an attachment without text");
+    let mut msg = Message::new(Viewtype::File);
+    msg.set_file_from_bytes(alice, "test.bin", &vec![1u8; 200_000])?;
+    let alice_msg_id = chat::send_msg(alice, alice_chat_id, &mut msg).await?;
+    alice.pop_sent_msg().await;
+    alice.pop_sent_msg().await;
+    forward_msgs(alice, &[alice_msg_id], alice_chat_id).await?;
+    let msg = bob
+        .recv_msg(&alice.pop_sent_msg_ext(rev_order).await.unwrap())
+        .await;
+    assert_eq!(msg.is_forwarded(), true);
+    let _ = bob.recv_msg_trash(&alice.pop_sent_msg().await).await;
+    let msg = Message::load_from_db(bob, msg.id).await?;
+    assert_eq!(msg.download_state(), DownloadState::Done);
+    assert_eq!(msg.is_forwarded(), true);
     Ok(())
 }
 
@@ -130,7 +145,7 @@ async fn test_saving_pre_message_empty_text() -> Result<()> {
 
     let pre_message = {
         let mut msg = Message::new(Viewtype::File);
-        msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 1_000_000], None)?;
+        msg.set_file_from_bytes(alice, "test.bin", &vec![0u8; 1_000_000])?;
         assert!(msg.get_filebytes(alice).await?.unwrap() > PRE_MSG_ATTACHMENT_SIZE_THRESHOLD);
         let msg_id = chat::send_msg(alice, alice_group_id, &mut msg).await?;
         let smtp_rows = alice.get_smtp_rows_for_msg(msg_id).await;

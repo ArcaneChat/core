@@ -7,7 +7,7 @@ use crate::config::Config;
 use crate::reaction::send_reaction;
 use crate::receive_imf::receive_imf;
 use crate::test_utils;
-use crate::test_utils::{E2EE_INFO_MSGS, TestContext, TestContextManager};
+use crate::test_utils::{E2EE_INFO_MSGS, TestContext, TestContextManager, receive_encrypted_imf};
 
 #[test]
 fn test_guess_msgtype_from_suffix() {
@@ -100,41 +100,6 @@ async fn test_no_quote() {
     assert!(msg.quoted_message(bob).await.unwrap().is_none());
 }
 
-/// Tests that quote of encrypted message
-/// cannot be sent unencrypted.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_unencrypted_quote_encrypted_message() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-
-    let alice = &tcm.alice().await;
-    let bob = &tcm.bob().await;
-    alice.allow_unencrypted().await?;
-    bob.allow_unencrypted().await?;
-
-    tcm.section("Bob sends encrypted message to Alice");
-    let alice_chat = alice.create_chat(bob).await;
-    let sent = alice
-        .send_text(alice_chat.id, "Hi! This is encrypted.")
-        .await;
-
-    let bob_received_message = bob.recv_msg(&sent).await;
-    assert_eq!(bob_received_message.get_showpadlock(), true);
-
-    // Bob quotes encrypted message in unencrypted chat.
-    let bob_email_chat = bob.create_email_chat(alice).await;
-    let mut msg = Message::new_text("I am sending an unencrypted reply.".to_string());
-    msg.set_quote(bob, Some(&bob_received_message)).await?;
-    chat::send_msg(bob, bob_email_chat.id, &mut msg).await?;
-
-    // Alice receives unencrypted message,
-    // but the quote of encrypted message is replaced with "...".
-    let alice_received_message = alice.recv_msg(&bob.pop_sent_msg().await).await;
-    assert_eq!(alice_received_message.quoted_text().unwrap(), "...");
-    assert_eq!(alice_received_message.get_showpadlock(), false);
-
-    Ok(())
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_get_chat_id() {
     // Alice receives a message that pops up as a contact request
@@ -196,7 +161,7 @@ async fn test_set_override_sender_name() {
     // explicitly check that the message does not create a mailing list
     // (mailing lists may also use `Sender:`-header)
     let chat = Chat::load_from_db(&bob, msg.chat_id).await.unwrap();
-    assert_ne!(chat.typ, Chattype::Mailinglist);
+    assert_eq!(chat.typ, Chattype::Single);
 
     // Alice receives message on another device.
     let msg = alice2.recv_msg(&sent_msg).await;
@@ -345,7 +310,7 @@ async fn test_msg_seen_on_imap_when_downloaded() -> Result<()> {
 
     let file_bytes = include_bytes!("../../test-data/image/screenshot.png");
     let mut msg = Message::new(Viewtype::Image);
-    msg.set_file_from_bytes(bob, "a.jpg", file_bytes, None)?;
+    msg.set_file_from_bytes(bob, "a.jpg", file_bytes)?;
     let sent_msg = bob.send_msg(bob_chat_id, &mut msg).await;
     let pre_msg = bob.pop_sent_msg().await;
     let msg = alice.recv_msg(&pre_msg).await;
@@ -385,7 +350,7 @@ async fn test_pre_and_post_msgs_deleted_ext(reorder: bool) -> Result<()> {
 
     let file_bytes = include_bytes!("../../test-data/image/screenshot.gif");
     let mut msg = Message::new(Viewtype::Image);
-    msg.set_file_from_bytes(alice, "a.jpg", file_bytes, None)?;
+    msg.set_file_from_bytes(alice, "a.jpg", file_bytes)?;
     let full_msg = alice.send_msg(alice_chat_id, &mut msg).await;
     let pre_msg = alice.pop_sent_msg().await;
 
@@ -498,23 +463,24 @@ async fn test_set_msg_failed_after_mdn() -> Result<()> {
 async fn test_is_bot() -> Result<()> {
     let mut tcm = TestContextManager::new();
     let alice = &tcm.alice().await;
-    alice.allow_unencrypted().await?;
+    let bob = &tcm.bob().await;
+    let charlie = &tcm.charlie().await;
 
     // Alice receives an auto-generated non-chat message.
     //
     // This could be a holiday notice,
     // in which case the message should be marked as bot-generated,
     // but the contact should not.
-    receive_imf(
+    receive_encrypted_imf(
         alice,
-        b"From: Claire <claire@example.com>\n\
+        charlie,
+        b"From: Charlie <charlie@example.net>\n\
                     To: alice@example.org\n\
-                    Message-ID: <789@example.com>\n\
+                    Message-ID: <789@example.net>\n\
                     Auto-Submitted: auto-generated\n\
                     Date: Fri, 29 Jan 2021 21:37:55 +0000\n\
                     \n\
                     hello\n",
-        false,
     )
     .await?;
     let msg = alice.get_last_msg().await;
@@ -524,17 +490,17 @@ async fn test_is_bot() -> Result<()> {
     assert!(!contact.is_bot());
 
     // Alice receives a message from Bob the bot.
-    receive_imf(
+    receive_encrypted_imf(
         alice,
-        b"From: Bob <bob@example.com>\n\
+        bob,
+        b"From: Bob <bob@example.net>\n\
                     To: alice@example.org\n\
                     Chat-Version: 1.0\n\
-                    Message-ID: <123@example.com>\n\
+                    Message-ID: <123@example.net>\n\
                     Auto-Submitted: auto-generated\n\
                     Date: Fri, 29 Jan 2021 21:37:55 +0000\n\
                     \n\
                     hello\n",
-        false,
     )
     .await?;
     let msg = alice.get_last_msg().await;
@@ -544,16 +510,16 @@ async fn test_is_bot() -> Result<()> {
     assert!(contact.is_bot());
 
     // Alice receives a message from Bob who is not the bot anymore.
-    receive_imf(
+    receive_encrypted_imf(
         alice,
-        b"From: Bob <bob@example.com>\n\
+        bob,
+        b"From: Bob <bob@example.net>\n\
                     To: alice@example.org\n\
                     Chat-Version: 1.0\n\
-                    Message-ID: <456@example.com>\n\
+                    Message-ID: <456@example.net>\n\
                     Date: Fri, 29 Jan 2021 21:37:55 +0000\n\
                     \n\
                     hello again\n",
-        false,
     )
     .await?;
     let msg = alice.get_last_msg().await;
@@ -690,7 +656,7 @@ async fn test_delete_msgs_sync() -> Result<()> {
     alice2.set_config_bool(Config::SyncMsgs, true).await?;
     bob.set_config_bool(Config::SyncMsgs, true).await?;
 
-    // Alice sends a messsage and receives it on the other device
+    // Alice sends a message and receives it on the other device
     let sent1 = alice.send_text(alice_chat_id, "foo").await;
     assert_eq!(alice_chat_id.get_msg_cnt(alice).await?, E2EE_INFO_MSGS + 1);
 
@@ -721,20 +687,20 @@ async fn test_sanitize_filename_message() -> Result<()> {
     // they need to be removed in case a backup is transferred to another platform
     // and the UI there tries to copy the blob to a file with the original name
     // before passing it to an external program.
-    msg.set_file_from_bytes(t, "/\\:ee.tx*T ", b"hallo", None)?;
+    msg.set_file_from_bytes(t, "/\\:ee.tx*T ", b"hallo")?;
     assert_eq!(msg.get_filename().unwrap(), "ee.txT");
 
     let blob = msg.param.get_file_blob(t)?.unwrap();
     assert_eq!(blob.suffix().unwrap(), "txt");
 
     // The filename shouldn't be empty if there were only illegal characters:
-    msg.set_file_from_bytes(t, "/\\:.txt", b"hallo", None)?;
+    msg.set_file_from_bytes(t, "/\\:.txt", b"hallo")?;
     assert_eq!(msg.get_filename().unwrap(), "file.txt");
 
-    msg.set_file_from_bytes(t, "/\\:", b"hallo", None)?;
+    msg.set_file_from_bytes(t, "/\\:", b"hallo")?;
     assert_eq!(msg.get_filename().unwrap(), "file");
 
-    msg.set_file_from_bytes(t, ".txt", b"hallo", None)?;
+    msg.set_file_from_bytes(t, ".txt", b"hallo")?;
     assert_eq!(msg.get_filename().unwrap(), "file.txt");
 
     Ok(())
@@ -749,7 +715,7 @@ async fn test_send_empty_file() -> Result<()> {
 
     let alice_chat = alice.create_chat(bob).await;
     let mut msg = Message::new(Viewtype::File);
-    msg.set_file_from_bytes(alice, "myfile", b"", None)?;
+    msg.set_file_from_bytes(alice, "myfile", b"")?;
     chat::send_msg(alice, alice_chat.id, &mut msg).await?;
     let sent = alice.pop_sent_msg().await;
 

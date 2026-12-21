@@ -172,9 +172,12 @@ pub enum Config {
     /// Own avatar filename.
     Selfavatar,
 
-    /// Send BCC copy to self.
+    /// `1` if there are other devices using this profile (multi-device),
+    /// `0` otherwise.
     ///
-    /// Should be enabled for multi-device setups.
+    /// Called `bcc_self` for historical reasons:
+    /// If there are multiple devices, then outgoing messages need to
+    /// be sent to self as a BCC-copy.
     ///
     /// This is automatically enabled when importing/exporting a backup,
     /// setting up a second device, or receiving a sync message.
@@ -466,12 +469,16 @@ pub enum Config {
     /// For now, the only effect of this option is that seen flags are not synchronized.
     TeamProfile,
 
-    /// Force encryption.
+    /// Generate Autocrypt 2 instead of Autocrypt 1 key.
+    #[strum(props(default = "0"))]
+    Autocrypt2,
+
+    /// Timestamp of the last Autocrypt2 key housekeeping.
     ///
-    /// When enabled, unencrypted messages cannot be sent
-    /// and incoming unencrypted messages are not fetched and not processed.
-    #[strum(props(default = "1"))]
-    ForceEncryption,
+    /// We limit the frequency of running housekeeping
+    /// to avoid deleting too many old subkeys at once
+    /// if the user temporarily sets the time in the future.
+    LastAutocrypt2Housekeeping,
 }
 
 impl Config {
@@ -487,12 +494,7 @@ impl Config {
     pub(crate) fn is_synced(&self) -> bool {
         matches!(
             self,
-            Self::Displayname
-                | Self::MdnsEnabled
-                | Self::Selfavatar
-                | Self::Selfstatus
-                | Self::AdvertiseBadge
-                | Self::ForceEncryption,
+            Self::Displayname | Self::MdnsEnabled | Self::Selfavatar | Self::Selfstatus | Self::AdvertiseBadge,
         )
     }
 }

@@ -32,12 +32,13 @@ use crate::config::Config;
 use crate::constants::{Blocked, Chattype, DC_GCL_NO_SPECIALS};
 use crate::contact::{Contact, ContactId, Modifier, Origin, import_vcard, make_vcard};
 use crate::context::Context;
+use crate::download::PRE_MSG_ATTACHMENT_SIZE_THRESHOLD;
 use crate::events::{Event, EventEmitter, EventType, Events};
 use crate::key::{self, DcKey, self_fingerprint};
-use crate::message::{Message, MessageState, MsgId};
+use crate::message::{Message, MessageState, MsgId, Viewtype};
 use crate::mimefactory;
 use crate::mimeparser::{MimeMessage, SystemMessage};
-use crate::pgp::SeipdVersion;
+use crate::pgp::{SeipdVersion, pgp_time};
 use crate::receive_imf::{ReceivedMsg, receive_imf};
 use crate::securejoin::{get_securejoin_qr, join_securejoin};
 use crate::smtp;
@@ -387,9 +388,10 @@ impl TestContextBuilder {
 
             let test_context = TestContext::new_internal(Some(unused_name)).await;
             test_context.configure_addr(&addr).await;
-            key::store_self_keypair(&test_context, &key_pair)
+            let new_key_pair = key::store_self_keypair(&test_context, key_pair.clone())
                 .await
                 .expect("Failed to save key");
+            assert_eq!(new_key_pair, key_pair);
 
             if let Some(offset) = self.id_offset {
                 test_context
@@ -571,8 +573,6 @@ impl TestContext {
             )
             .await
             .unwrap();
-        // Invalidate the cached self key so that it is regenerated with the new list.
-        self.self_public_key.lock().await.take();
     }
 
     pub async fn set_sending_addr(&mut self, addr: &str) {
@@ -855,6 +855,14 @@ ORDER BY id"
         assert_eq!(received.chat_id, ChatId::TRASH);
     }
 
+    /// Receives a message and asserts that it is ignored without even adding a trash entry.
+    pub async fn recv_msg_ignored(&self, msg: &SentMessage<'_>) {
+        let received = receive_imf(self, msg.payload().as_bytes(), false)
+            .await
+            .unwrap();
+        assert!(received.is_none());
+    }
+
     /// Receives a read receipt from `reader`, who received `msg`.
     pub async fn recv_mdn(&self, reader: &TestContext, msg: &Message) -> Result<()> {
         let queued_mdn = mimefactory::mdn(reader, msg.from_id, &msg.rfc724_mid, vec![]).await?;
@@ -930,14 +938,6 @@ ORDER BY id"
             Modifier::Created => info!(&self.ctx, "Contact {} created by TestContext", &addr),
         }
         contact_id
-    }
-
-    /// Returns the [`Contact`] for the other [`TestContext`], creating it if necessary.
-    pub async fn add_or_lookup_address_contact(&self, other: &TestContext) -> Contact {
-        let contact_id = self.add_or_lookup_address_contact_id(other).await;
-        let contact = Contact::get_by_id(&self.ctx, contact_id).await.unwrap();
-        assert_eq!(contact.is_key_contact(), false);
-        contact
     }
 
     /// Returns the [`ContactId`] for the other [`TestContext`], creating it if necessary.
@@ -1020,17 +1020,6 @@ ORDER BY id"
     /// then creates a single chat with this contact.
     pub async fn create_chat(&self, other: &TestContext) -> Chat {
         let chat_id = self.create_chat_id(other).await;
-        Chat::load_from_db(self, chat_id).await.unwrap()
-    }
-
-    /// Creates or returns an existing single [`Chat`] with another account
-    /// by email address.
-    ///
-    /// This function can be used to create unencrypted chats.
-    pub async fn create_email_chat(&self, other: &TestContext) -> Chat {
-        let contact = self.add_or_lookup_address_contact(other).await;
-        let chat_id = ChatId::create_for_contact(self, contact.id).await.unwrap();
-
         Chat::load_from_db(self, chat_id).await.unwrap()
     }
 
@@ -1155,8 +1144,6 @@ ORDER BY id"
             } else {
                 contact.get_addr().to_string()
             }
-        } else if sel_chat.get_type() == Chattype::Mailinglist && !members.is_empty() {
-            "mailinglist".to_string()
         } else {
             format!("{} member(s)", members.len())
         };
@@ -1226,12 +1213,6 @@ ORDER BY id"
         chat_id
     }
 
-    /// Allow reception of unencrypted messages.
-    pub async fn allow_unencrypted(&self) -> Result<()> {
-        self.set_config_bool(Config::ForceEncryption, false).await?;
-        Ok(())
-    }
-
     /// Asserts a warning containing `pat` should be logged.
     ///
     /// Delegates to [`InnerLogSink::assert_warn`].
@@ -1286,6 +1267,7 @@ pub async fn encrypt_raw_message(
     cleartext.extend_from_slice(payload);
     let sign_key = Some(key::load_self_secret_key(context).await?);
     let encrypted_payload = crate::pgp::pk_encrypt(
+        pgp_time(),
         cleartext,
         encryption_keyring,
         sign_key.as_ref(),
@@ -1325,6 +1307,35 @@ pub async fn receive_encrypted_imf(
         .await?
         .unwrap();
     Ok(received_msg)
+}
+
+/// Sends a message with an attachment larger than [`PRE_MSG_ATTACHMENT_SIZE_THRESHOLD`]
+/// and returns the sent pre- and post-message.
+pub(crate) async fn send_large_file_message<'a>(
+    sender: &'a TestContext,
+    target_chat: ChatId,
+    view_type: Viewtype,
+    content: &[u8],
+) -> Result<(SentMessage<'a>, SentMessage<'a>, MsgId)> {
+    let mut msg = Message::new(view_type);
+    let file_name = match view_type {
+        Viewtype::Webxdc => "test.xdc",
+        Viewtype::Vcard => "test.vcf",
+        _ => "test.bin",
+    };
+    msg.set_file_from_bytes(sender, file_name, content)?;
+    msg.set_text("test".to_owned());
+
+    // assert that test attachment is bigger than limit
+    assert!(msg.get_filebytes(sender).await?.unwrap() > PRE_MSG_ATTACHMENT_SIZE_THRESHOLD);
+
+    let msg_id = chat::send_msg(sender, target_chat, &mut msg).await?;
+    let smtp_rows = sender.get_smtp_rows_for_msg(msg_id).await;
+
+    assert_eq!(smtp_rows.len(), 2);
+    let pre_message = smtp_rows.first().expect("Pre-Message exists");
+    let post_message = smtp_rows.get(1).expect("Post-Message exists");
+    Ok((pre_message.to_owned(), post_message.to_owned(), msg_id))
 }
 
 impl Deref for TestContext {
@@ -1722,12 +1733,6 @@ impl EventTracker {
             _ => false,
         })
         .await
-    }
-
-    /// Wait for the next IncomingMsg event.
-    pub async fn wait_next_incoming_message(&self) {
-        self.get_matching(|evt| matches!(evt, EventType::IncomingMsg { .. }))
-            .await;
     }
 
     /// Clears event queue.

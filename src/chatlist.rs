@@ -12,10 +12,8 @@ use crate::contact::{Contact, ContactId};
 use crate::context::Context;
 use crate::log::warn;
 use crate::message::{Message, MessageState, MsgId};
-use crate::param::{Param, Params};
 use crate::stock_str;
 use crate::summary::Summary;
-use crate::tools::IsNoneOrEmpty;
 
 /// Regex to find out if a query should filter by unread messages.
 pub static IS_UNREAD_FILTER: LazyLock<regex::Regex> =
@@ -215,17 +213,13 @@ ORDER BY timestamp DESC, id DESC LIMIT 1)"
                 let process_row = |row: &rusqlite::Row| {
                     let chat_id: ChatId = row.get(0)?;
                     let typ: Chattype = row.get(1)?;
-                    let param: Params = row.get::<_, String>(2)?.parse().unwrap_or_default();
-                    let msg_id: Option<MsgId> = row.get(3)?;
-                    Ok((chat_id, typ, param, msg_id))
+                    let msg_id: Option<MsgId> = row.get(2)?;
+                    Ok((chat_id, typ, msg_id))
                 };
                 let process_rows = |rows: rusqlite::AndThenRows<_>| {
-                    rows.filter_map(|row: std::result::Result<(_, _, Params, _), _>| match row {
-                        Ok((chat_id, typ, param, msg_id)) => {
-                            if typ == Chattype::InBroadcast
-                                || (typ == Chattype::Mailinglist
-                                    && param.get(Param::ListPost).is_none_or_empty())
-                            {
+                    rows.filter_map(|row: std::result::Result<(_, Chattype, _), _>| match row {
+                        Ok((chat_id, typ, msg_id)) => {
+                            if typ == Chattype::InBroadcast {
                                 None
                             } else {
                                 Some(Ok((chat_id, msg_id)))
@@ -236,7 +230,7 @@ ORDER BY timestamp DESC, id DESC LIMIT 1)"
                     .collect::<std::result::Result<Vec<_>, _>>()
                 };
                 context.sql.query_map(concat!(
-                    "SELECT c.id, c.type, c.param, m.id
+                    "SELECT c.id, c.type, m.id
                      FROM chats c
                      LEFT JOIN msgs m
                             ON c.id=m.chat_id
@@ -279,27 +273,6 @@ ORDER BY timestamp DESC, id DESC LIMIT 1)"
             ids
         };
 
-        Ok(Chatlist { ids })
-    }
-
-    /// Converts list of chat IDs to a chatlist.
-    pub(crate) async fn from_chat_ids(context: &Context, chat_ids: &[ChatId]) -> Result<Self> {
-        let mut ids = Vec::new();
-        for &chat_id in chat_ids {
-            let msg_id: Option<MsgId> = context
-                .sql
-                .query_get_value(
-                    "SELECT id
-                   FROM msgs
-                  WHERE chat_id=?1
-                    AND (hidden=0 OR state=?2)
-                  ORDER BY timestamp DESC, id DESC LIMIT 1",
-                    (chat_id, MessageState::OutDraft),
-                )
-                .await
-                .with_context(|| format!("failed to get msg ID for chat {chat_id}"))?;
-            ids.push((chat_id, msg_id));
-        }
         Ok(Chatlist { ids })
     }
 
@@ -382,10 +355,7 @@ ORDER BY timestamp DESC, id DESC LIMIT 1)"
         let lastcontact = if let Some(lastmsg) = &lastmsg {
             if lastmsg.from_id == ContactId::SELF {
                 None
-            } else if chat.typ == Chattype::Group
-                || chat.typ == Chattype::Mailinglist
-                || chat.is_self_talk()
-            {
+            } else if chat.typ == Chattype::Group || chat.is_self_talk() {
                 let lastcontact = Contact::get_by_id(context, lastmsg.from_id)
                     .await
                     .context("loading contact failed")?;
@@ -459,7 +429,8 @@ mod tests {
         add_contact_to_chat, create_broadcast, create_group, get_chat_contacts,
         remove_contact_from_chat, send_text_msg, set_chat_name,
     };
-    use crate::receive_imf::receive_imf;
+    use crate::config::Config;
+
     use crate::securejoin::get_securejoin_qr;
     use crate::stock_str::StockMessage;
     use crate::test_utils::TestContext;
@@ -650,23 +621,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_search_single_chat() -> anyhow::Result<()> {
-        let t = TestContext::new_alice().await;
-        t.allow_unencrypted().await?;
+        let mut tcm = TestContextManager::new();
+        let t = tcm.alice().await;
+        let bob = tcm.bob().await;
+        bob.set_config(Config::Displayname, Some("Bob Authname"))
+            .await?;
 
-        // receive a single chat message
-        receive_imf(
-            &t,
-            b"From: Bob Authname <bob@example.org>\n\
-                 To: alice@example.org\n\
-                 Subject: foo\n\
-                 Message-ID: <msg1234@example.org>\n\
-                 Chat-Version: 1.0\n\
-                 Date: Sun, 22 Mar 2021 22:37:57 +0000\n\
-                 \n\
-                 hello foo\n",
-            false,
-        )
-        .await?;
+        tcm.send_recv(&bob, &t, "hello foo").await;
 
         let chats = Chatlist::try_load(&t, 0, Some("Bob Authname"), None).await?;
         // Contact request should be searchable
@@ -687,8 +648,7 @@ mod tests {
         assert_eq!(chats.get_chat_id(0).unwrap(), chat_id);
 
         // change the name of the contact; this also changes the name of the single chat
-        let test_id = Contact::create(&t, "Bob Nickname", "bob@example.org").await?;
-        assert_eq!(contact_id, test_id);
+        contact_id.set_name(&t, "Bob Nickname").await?;
         let chat = Chat::load_from_db(&t, chat_id).await?;
         assert_eq!(chat.get_name(), "Bob Nickname");
         let chats = Chatlist::try_load(&t, 0, Some("bob authname"), None).await?;
@@ -697,8 +657,7 @@ mod tests {
         assert_eq!(chats.len(), 1);
 
         // revert contact to authname, this again changes the name of the single chat
-        let test_id = Contact::create(&t, "", "bob@example.org").await?;
-        assert_eq!(contact_id, test_id);
+        contact_id.set_name(&t, "").await?;
         let chat = Chat::load_from_db(&t, chat_id).await?;
         assert_eq!(chat.get_name(), "Bob Authname");
         let chats = Chatlist::try_load(&t, 0, Some("bob authname"), None).await?;
@@ -711,23 +670,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_search_single_chat_without_authname() -> anyhow::Result<()> {
-        let t = TestContext::new_alice().await;
-        t.allow_unencrypted().await?;
+        let mut tcm = TestContextManager::new();
+        let t = tcm.alice().await;
+        let bob = tcm.bob().await;
 
         // receive a single chat message without authname set
-        receive_imf(
-            &t,
-            b"From: bob@example.org\n\
-                 To: alice@example.org\n\
-                 Subject: foo\n\
-                 Message-ID: <msg5678@example.org>\n\
-                 Chat-Version: 1.0\n\
-                 Date: Sun, 22 Mar 2021 22:38:57 +0000\n\
-                 \n\
-                 hello foo\n",
-            false,
-        )
-        .await?;
+        tcm.send_recv(&bob, &t, "hello foo").await;
 
         let msg = t.get_last_msg().await;
         let chat_id = msg.get_chat_id();
@@ -735,30 +683,28 @@ mod tests {
         let contacts = get_chat_contacts(&t, chat_id).await?;
         let contact_id = *contacts.first().unwrap();
         let chat = Chat::load_from_db(&t, chat_id).await?;
-        assert_eq!(chat.get_name(), "bob@example.org");
+        assert_eq!(chat.get_name(), "bob@example.net");
 
         // check, the single chat can be found using chatlist search query
-        let chats = Chatlist::try_load(&t, 0, Some("bob@example.org"), None).await?;
+        let chats = Chatlist::try_load(&t, 0, Some("bob@example.net"), None).await?;
         assert_eq!(chats.len(), 1);
         assert_eq!(chats.get_chat_id(0)?, chat_id);
 
         // change the name of the contact; this also changes the name of the single chat
-        let test_id = Contact::create(&t, "Bob Nickname", "bob@example.org").await?;
-        assert_eq!(contact_id, test_id);
+        contact_id.set_name(&t, "Bob Nickname").await?;
         let chat = Chat::load_from_db(&t, chat_id).await?;
         assert_eq!(chat.get_name(), "Bob Nickname");
-        let chats = Chatlist::try_load(&t, 0, Some("bob@example.org"), None).await?;
+        let chats = Chatlist::try_load(&t, 0, Some("bob@example.net"), None).await?;
         assert_eq!(chats.len(), 0); // email-addresses are searchable in contacts, not in chats
         let chats = Chatlist::try_load(&t, 0, Some("Bob Nickname"), None).await?;
         assert_eq!(chats.len(), 1);
         assert_eq!(chats.get_chat_id(0)?, chat_id);
 
         // revert name change, this again changes the name of the single chat to the email-address
-        let test_id = Contact::create(&t, "", "bob@example.org").await?;
-        assert_eq!(contact_id, test_id);
+        contact_id.set_name(&t, "").await?;
         let chat = Chat::load_from_db(&t, chat_id).await?;
-        assert_eq!(chat.get_name(), "bob@example.org");
-        let chats = Chatlist::try_load(&t, 0, Some("bob@example.org"), None).await?;
+        assert_eq!(chat.get_name(), "bob@example.net");
+        let chats = Chatlist::try_load(&t, 0, Some("bob@example.net"), None).await?;
         assert_eq!(chats.len(), 1);
         let chats = Chatlist::try_load(&t, 0, Some("bob nickname"), None).await?;
         assert_eq!(chats.len(), 0);

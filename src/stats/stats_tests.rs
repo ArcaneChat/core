@@ -1,9 +1,7 @@
 use std::time::Duration;
 
 use super::*;
-use crate::chat::{
-    Chat, create_broadcast, create_group, create_group_unencrypted, get_chat_contacts,
-};
+use crate::chat::{create_broadcast, create_group, get_chat_contacts};
 use crate::imap::ServerMetadata;
 use crate::mimeparser::SystemMessage;
 use crate::qr::check_qr;
@@ -28,8 +26,6 @@ async fn test_maybe_send_stats() -> Result<()> {
     let msg = get_chat_msg(alice, chat_id, 0, 2).await;
     assert_eq!(msg.get_info_type(), SystemMessage::ChatE2ee);
 
-    let chat = Chat::load_from_db(alice, chat_id).await?;
-    assert!(chat.is_encrypted(alice).await?);
     let contacts = get_chat_contacts(alice, chat_id).await?;
     assert_eq!(contacts.len(), 1);
     let msg = get_chat_msg(alice, chat_id, 1, 2).await;
@@ -149,8 +145,6 @@ async fn test_message_stats() -> Result<()> {
     alice
         .set_config_internal(Config::StatsSending, Some("1"))
         .await?;
-    alice.allow_unencrypted().await?;
-    let email_chat = alice.create_email_chat(bob).await;
     let encrypted_chat = alice.create_chat(bob).await;
 
     let mut expected: BTreeMap<Chattype, MessageStats> = BTreeMap::from_iter([
@@ -159,10 +153,6 @@ async fn test_message_stats() -> Result<()> {
         (Chattype::OutBroadcast, MessageStats::default()),
     ]);
 
-    check_stats(&update_get_stats(alice).await, &expected);
-
-    alice.send_text(email_chat.id, "foo").await;
-    expected.get_mut(&Chattype::Single).unwrap().unencrypted += 1;
     check_stats(&update_get_stats(alice).await, &expected);
 
     alice.send_text(encrypted_chat.id, "foo").await;
@@ -187,11 +177,6 @@ async fn test_message_stats() -> Result<()> {
 
     let empty_group = create_group(alice, "Notes").await?;
     alice.send_text(empty_group, "foo").await;
-    expected.get_mut(&Chattype::Group).unwrap().only_to_self += 1;
-    check_stats(&update_get_stats(alice).await, &expected);
-
-    let empty_unencrypted = create_group_unencrypted(alice, "Email thread").await?;
-    alice.send_text(empty_unencrypted, "foo").await;
     expected.get_mut(&Chattype::Group).unwrap().only_to_self += 1;
     check_stats(&update_get_stats(alice).await, &expected);
 

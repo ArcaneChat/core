@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use strum_macros::EnumIter;
 
 use crate::blob::BlobObject;
-use crate::chatlist::Chatlist;
 use crate::chatlist_events;
 use crate::color::str_to_color;
 use crate::config::Config;
@@ -101,9 +100,6 @@ pub(crate) enum CantSendReason {
     /// The chat is a contact request, it needs to be accepted before sending a message.
     ContactRequest,
 
-    /// Mailing list without known List-Post header.
-    ReadOnlyMailingList,
-
     /// Incoming broadcast channel where the user can't send messages.
     InBroadcast,
 
@@ -123,9 +119,6 @@ impl fmt::Display for CantSendReason {
                 f,
                 "contact request chat should be accepted before sending messages"
             ),
-            Self::ReadOnlyMailingList => {
-                write!(f, "mailing list does not have a know post address")
-            }
             Self::InBroadcast => {
                 write!(f, "Broadcast channel is read-only")
             }
@@ -313,6 +306,10 @@ impl ChatId {
         param: Option<String>,
         timestamp: i64,
     ) -> Result<Self> {
+        ensure!(
+            !grpid.is_empty(),
+            "Can't create {chattype} without group ID"
+        );
         let grpname = sanitize_single_line(grpname);
         let timestamp = cmp::min(timestamp, time());
         let row_id =
@@ -330,11 +327,8 @@ impl ChatId {
             ).await?;
 
         let chat_id = ChatId::new(u32::try_from(row_id)?);
-        let chat = Chat::load_from_db(context, chat_id).await?;
 
-        if chat.is_encrypted(context).await? {
-            chat_id.add_e2ee_notice(context, timestamp).await?;
-        }
+        chat_id.add_e2ee_notice(context, timestamp).await?;
 
         info!(
             context,
@@ -408,7 +402,7 @@ impl ChatId {
                 info!(context, "Can't block groups yet, deleting the chat.");
                 delete = true;
             }
-            Chattype::Mailinglist | Chattype::InBroadcast => {
+            Chattype::InBroadcast => {
                 if self.set_blocked(context, Blocked::Yes).await? {
                     context.emit_event(EventType::ChatModified(self));
                 }
@@ -480,9 +474,6 @@ impl ChatId {
                     }
                 }
             }
-            Chattype::Mailinglist => {
-                // If the message is from a mailing list, the contacts are not counted as "known"
-            }
         }
 
         if self.set_blocked(context, Blocked::Not).await? {
@@ -517,6 +508,7 @@ impl ChatId {
             None,
             None,
             None,
+            None,
         )
         .await?;
         Ok(())
@@ -535,6 +527,7 @@ impl ChatId {
             SystemMessage::Unknown,
             Some(sort_timestamp),
             time(),
+            None,
             None,
             None,
             None,
@@ -728,7 +721,7 @@ SELECT id, rfc724_mid, pre_rfc724_mid, timestamp, ?, 1 FROM msgs WHERE chat_id=?
         context
             .set_config_internal(Config::LastHousekeeping, None)
             .await?;
-        context.scheduler.interrupt_smtp().await;
+        context.scheduler.interrupt_inbox().await;
 
         Ok(())
     }
@@ -1010,122 +1003,6 @@ SELECT id, rfc724_mid, pre_rfc724_mid, timestamp, ?, 1 FROM msgs WHERE chat_id=?
         Ok(timestamp)
     }
 
-    /// Returns a list of active similar chat IDs sorted by similarity metric.
-    ///
-    /// Jaccard similarity coefficient is used to estimate similarity of chat member sets.
-    ///
-    /// Chat is considered active if something was posted there within the last 42 days.
-    #[expect(clippy::arithmetic_side_effects)]
-    pub async fn get_similar_chat_ids(self, context: &Context) -> Result<Vec<(ChatId, f64)>> {
-        // Count number of common members in this and other chats.
-        let intersection = context
-            .sql
-            .query_map_vec(
-                "SELECT y.chat_id, SUM(x.contact_id = y.contact_id)
-                 FROM chats_contacts as x
-                 JOIN chats_contacts as y
-                 WHERE x.contact_id > 9
-                   AND y.contact_id > 9
-                   AND x.add_timestamp >= x.remove_timestamp
-                   AND y.add_timestamp >= y.remove_timestamp
-                   AND x.chat_id=?
-                   AND y.chat_id<>x.chat_id
-                   AND y.chat_id>?
-                 GROUP BY y.chat_id",
-                (self, ChatId::LAST_SPECIAL),
-                |row| {
-                    let chat_id: ChatId = row.get(0)?;
-                    let intersection: f64 = row.get(1)?;
-                    Ok((chat_id, intersection))
-                },
-            )
-            .await
-            .context("failed to calculate member set intersections")?;
-
-        let chat_size: HashMap<ChatId, f64> = context
-            .sql
-            .query_map_collect(
-                "SELECT chat_id, count(*) AS n
-                 FROM chats_contacts
-                 WHERE contact_id > ? AND chat_id > ?
-                 AND add_timestamp >= remove_timestamp
-                 GROUP BY chat_id",
-                (ContactId::LAST_SPECIAL, ChatId::LAST_SPECIAL),
-                |row| {
-                    let chat_id: ChatId = row.get(0)?;
-                    let size: f64 = row.get(1)?;
-                    Ok((chat_id, size))
-                },
-            )
-            .await
-            .context("failed to count chat member sizes")?;
-
-        let our_chat_size = chat_size.get(&self).copied().unwrap_or_default();
-        let mut chats_with_metrics = Vec::new();
-        for (chat_id, intersection_size) in intersection {
-            if intersection_size > 0.0 {
-                let other_chat_size = chat_size.get(&chat_id).copied().unwrap_or_default();
-                let union_size = our_chat_size + other_chat_size - intersection_size;
-                let metric = intersection_size / union_size;
-                chats_with_metrics.push((chat_id, metric))
-            }
-        }
-        chats_with_metrics.sort_unstable_by(|(chat_id1, metric1), (chat_id2, metric2)| {
-            metric2
-                .partial_cmp(metric1)
-                .unwrap_or(chat_id2.cmp(chat_id1))
-        });
-
-        // Select up to five similar active chats.
-        let mut res = Vec::new();
-        let now = time();
-        for (chat_id, metric) in chats_with_metrics {
-            if let Some(chat_timestamp) = chat_id.get_timestamp(context).await?
-                && now > chat_timestamp + 42 * 24 * 3600
-            {
-                // Chat was inactive for 42 days, skip.
-                continue;
-            }
-
-            if metric < 0.1 {
-                // Chat is unrelated.
-                break;
-            }
-
-            let chat = Chat::load_from_db(context, chat_id).await?;
-            if chat.typ != Chattype::Group {
-                continue;
-            }
-
-            match chat.visibility {
-                ChatVisibility::Normal | ChatVisibility::Pinned => {}
-                ChatVisibility::Archived => continue,
-            }
-
-            res.push((chat_id, metric));
-            if res.len() >= 5 {
-                break;
-            }
-        }
-
-        Ok(res)
-    }
-
-    /// Returns similar chats as a [`Chatlist`].
-    ///
-    /// [`Chatlist`]: crate::chatlist::Chatlist
-    pub async fn get_similar_chatlist(self, context: &Context) -> Result<Chatlist> {
-        let chat_ids: Vec<ChatId> = self
-            .get_similar_chat_ids(context)
-            .await
-            .context("failed to get similar chat IDs")?
-            .into_iter()
-            .map(|(chat_id, _metric)| chat_id)
-            .collect();
-        let chatlist = Chatlist::from_chat_ids(context, &chat_ids).await?;
-        Ok(chatlist)
-    }
-
     pub(crate) async fn get_param(self, context: &Context) -> Result<Params> {
         let res: Option<String> = context
             .sql
@@ -1221,11 +1098,6 @@ SELECT id, rfc724_mid, pre_rfc724_mid, timestamp, ?, 1 FROM msgs WHERE chat_id=?
     ///
     /// To get more verbose summary for a contact, including its key fingerprint, use [`Contact::get_encrinfo`].
     pub async fn get_encryption_info(self, context: &Context) -> Result<String> {
-        let chat = Chat::load_from_db(context, self).await?;
-        if !chat.is_encrypted(context).await? {
-            return Ok(stock_str::encr_none(context));
-        }
-
         let mut ret = stock_str::messages_are_e2ee(context) + "\n";
 
         for &contact_id in get_chat_contacts(context, self)
@@ -1387,8 +1259,8 @@ pub struct Chat {
     /// Whether the chat is archived or pinned.
     pub visibility: ChatVisibility,
 
-    /// Group ID. For [`Chattype::Mailinglist`] -- mailing list address. Empty for single chats and
-    /// ad-hoc groups.
+    /// Group ID. Empty for single chats and
+    /// legacy ad-hoc groups.
     pub grpid: String,
 
     /// Whether the chat is blocked, unblocked or a contact request.
@@ -1477,11 +1349,6 @@ impl Chat {
         self.param.exists(Param::Devicetalk)
     }
 
-    /// Returns true if chat is a mailing list.
-    pub fn is_mailing_list(&self) -> bool {
-        self.typ == Chattype::Mailinglist
-    }
-
     /// Returns None if user can send messages to this chat.
     ///
     /// Otherwise returns a reason useful for logging.
@@ -1515,12 +1382,6 @@ impl Chat {
                 return Ok(Some(reason));
             }
         }
-        if self.is_mailing_list() && self.get_mailinglist_addr().is_none_or_empty() {
-            let reason = ReadOnlyMailingList;
-            if !skip_fn(&reason) {
-                return Ok(Some(reason));
-            }
-        }
         if self.typ == Chattype::InBroadcast {
             let reason = InBroadcast;
             if !skip_fn(&reason) {
@@ -1539,7 +1400,7 @@ impl Chat {
             let contact_ids = get_chat_contacts(context, self.id).await?;
             if let Some(contact_id) = contact_ids.first() {
                 let contact = Contact::get_by_id(context, *contact_id).await?;
-                if contact.is_key_contact() && contact.public_key(context).await?.is_none() {
+                if contact.public_key(context).await?.is_none() {
                     return Ok(Some(reason));
                 }
             }
@@ -1560,7 +1421,7 @@ impl Chat {
     /// The function does not check if the chat type allows editing of concrete elements.
     pub async fn is_self_in_chat(&self, context: &Context) -> Result<bool> {
         match self.typ {
-            Chattype::Single | Chattype::OutBroadcast | Chattype::Mailinglist => Ok(true),
+            Chattype::Single | Chattype::OutBroadcast => Ok(true),
             Chattype::Group | Chattype::InBroadcast => {
                 is_contact_in_chat(context, self.id, ContactId::SELF).await
             }
@@ -1593,11 +1454,6 @@ impl Chat {
         &self.name
     }
 
-    /// Returns mailing list address where messages are sent to.
-    pub fn get_mailinglist_addr(&self) -> Option<&str> {
-        self.param.get(Param::ListPost)
-    }
-
     /// Returns profile image path for the chat.
     pub async fn get_profile_image(&self, context: &Context) -> Result<Option<PathBuf>> {
         if self.id.is_archived_link() {
@@ -1608,16 +1464,8 @@ impl Chat {
             return Ok(Some(get_device_icon(context).await?));
         } else if self.is_self_talk() {
             return Ok(Some(get_saved_messages_icon(context).await?));
-        } else if !self.is_encrypted(context).await? {
-            // This is an unencrypted chat, show a special avatar that marks it as such.
-            return Ok(Some(get_abs_path(
-                context,
-                Path::new(&get_unencrypted_icon(context).await?),
-            )));
         } else if self.typ == Chattype::Single {
             // For single chats, we always use the same avatar as for the contact
-            // This is before the `self.is_encrypted()` check, because that function
-            // has two database calls, i.e. it's slow
             let contacts = get_chat_contacts(context, self.id).await?;
             if let Some(contact_id) = contacts.first() {
                 let contact = Contact::get_by_id(context, *contact_id).await?;
@@ -1705,42 +1553,6 @@ impl Chat {
     /// This means a message has been sent to it and it _not_ only exists on the users device.
     pub fn is_promoted(&self) -> bool {
         !self.is_unpromoted()
-    }
-
-    /// Returns true if the chat is encrypted.
-    pub async fn is_encrypted(&self, context: &Context) -> Result<bool> {
-        let is_encrypted = self.is_self_talk()
-            || match self.typ {
-                Chattype::Single => {
-                    match context
-                        .sql
-                        .query_row_optional(
-                            "SELECT cc.contact_id, c.fingerprint<>''
-                             FROM chats_contacts cc LEFT JOIN contacts c
-                                 ON c.id=cc.contact_id
-                             WHERE cc.chat_id=?
-                            ",
-                            (self.id,),
-                            |row| {
-                                let id: ContactId = row.get(0)?;
-                                let is_key: bool = row.get(1)?;
-                                Ok((id, is_key))
-                            },
-                        )
-                        .await?
-                    {
-                        Some((id, is_key)) => is_key || id == ContactId::DEVICE,
-                        None => true,
-                    }
-                }
-                Chattype::Group => {
-                    // Do not encrypt ad-hoc groups.
-                    !self.grpid.is_empty()
-                }
-                Chattype::Mailinglist => false,
-                Chattype::OutBroadcast | Chattype::InBroadcast => true,
-            };
-        Ok(is_encrypted)
     }
 
     /// Returns true if location streaming is enabled in the chat.
@@ -2050,45 +1862,27 @@ impl Chat {
 
     /// Sends a `SyncAction` synchronising chat contacts to other devices.
     pub(crate) async fn sync_contacts(&self, context: &Context) -> Result<()> {
-        if self.is_encrypted(context).await? {
-            let self_fp = self_fingerprint(context).await?;
-            let fingerprint_addrs = context
-                .sql
-                .query_map_vec(
-                    "SELECT c.id, c.fingerprint, c.addr
+        let self_fp = self_fingerprint(context).await?;
+        let fingerprint_addrs = context
+            .sql
+            .query_map_vec(
+                "SELECT c.id, c.fingerprint, c.addr
                      FROM contacts c INNER JOIN chats_contacts cc
                      ON c.id=cc.contact_id
                      WHERE cc.chat_id=? AND cc.add_timestamp >= cc.remove_timestamp",
-                    (self.id,),
-                    |row| {
-                        if row.get::<_, ContactId>(0)? == ContactId::SELF {
-                            return Ok((self_fp.to_string(), String::new()));
-                        }
-                        let fingerprint = row.get(1)?;
-                        let addr = row.get(2)?;
-                        Ok((fingerprint, addr))
-                    },
-                )
-                .await?;
-            self.sync(context, SyncAction::SetPgpContacts(fingerprint_addrs))
-                .await?;
-        } else {
-            let addrs = context
-                .sql
-                .query_map_vec(
-                    "SELECT c.addr \
-                    FROM contacts c INNER JOIN chats_contacts cc \
-                    ON c.id=cc.contact_id \
-                    WHERE cc.chat_id=? AND cc.add_timestamp >= cc.remove_timestamp",
-                    (self.id,),
-                    |row| {
-                        let addr: String = row.get(0)?;
-                        Ok(addr)
-                    },
-                )
-                .await?;
-            self.sync(context, SyncAction::SetContacts(addrs)).await?;
-        }
+                (self.id,),
+                |row| {
+                    if row.get::<_, ContactId>(0)? == ContactId::SELF {
+                        return Ok((self_fp.to_string(), String::new()));
+                    }
+                    let fingerprint = row.get(1)?;
+                    let addr = row.get(2)?;
+                    Ok((fingerprint, addr))
+                },
+            )
+            .await?;
+        self.sync(context, SyncAction::SetPgpContacts(fingerprint_addrs))
+            .await?;
         Ok(())
     }
 
@@ -2117,10 +1911,7 @@ impl Chat {
                 }
                 Ok(r)
             }
-            Chattype::OutBroadcast
-            | Chattype::InBroadcast
-            | Chattype::Group
-            | Chattype::Mailinglist => {
+            Chattype::OutBroadcast | Chattype::InBroadcast | Chattype::Group => {
                 if !self.grpid.is_empty() {
                     return Ok(Some(SyncId::Grpid(self.grpid.clone())));
                 }
@@ -2466,10 +2257,7 @@ impl ChatIdBlocked {
             .await?;
 
         let chat = Chat::load_from_db(context, chat_id).await?;
-        if chat.is_encrypted(context).await?
-            && !chat.param.exists(Param::Devicetalk)
-            && !chat.param.exists(Param::Selftalk)
-        {
+        if !chat.param.exists(Param::Devicetalk) && !chat.param.exists(Param::Selftalk) {
             chat_id.add_e2ee_notice(context, now).await?;
         }
 
@@ -2558,7 +2346,7 @@ async fn prepare_msg_blob(context: &Context, msg: &mut Message) -> Result<()> {
     // running numbers, etc.
     let filename: String = match viewtype_orig {
         Viewtype::Voice => format!(
-            "voice-messsage_{}.{suffix}",
+            "voice-message_{}.{suffix}",
             chrono::Utc
                 .timestamp_opt(msg.timestamp_sort, 0)
                 .single()
@@ -2706,7 +2494,10 @@ async fn prepare_send_msg(
             msg.param.get_int(Param::Reaction).unwrap_or_default() != 0
                 || matches!(
                     msg.param.get_cmd(),
-                    SystemMessage::MemberRemovedFromGroup | SystemMessage::SecurejoinMessage
+                    SystemMessage::MemberRemovedFromGroup
+                        | SystemMessage::SecurejoinMessage
+                        | SystemMessage::IrohNodeAddr
+                        | SystemMessage::WebxdcStatusUpdate
                 )
         }
         CantSendReason::MissingKey => msg
@@ -2749,7 +2540,6 @@ async fn prepare_send_msg(
     if msg.state == MessageState::Undefined
         // Legacy SecureJoin "v*-request" messages are unencrypted.
         && msg.param.get_cmd() != SystemMessage::SecurejoinMessage
-        && chat.is_encrypted(context).await?
     {
         msg.param.set_int(Param::GuaranteeE2ee, 1);
         if !msg.id.is_unset() {
@@ -2779,7 +2569,7 @@ async fn prepare_send_msg(
 /// Pre-Message is a small message with metadata which announces a larger Post-Message.
 /// Post-Messages are not downloaded in the background.
 ///
-/// If pre-message is not nessesary, this returns `None` as the 0th value.
+/// If pre-message is not necessary, this returns `None` as the 0th value.
 async fn render_mime_message_and_pre_message(
     context: &Context,
     msg: &mut Message,
@@ -2857,8 +2647,7 @@ async fn create_send_msg_jobs(context: &Context, msg: &mut Message) -> Result<Ve
         || (!msg
             .param
             .get_bool(Param::ForcePlaintext)
-            .unwrap_or_default()
-            && context.get_config_bool(Config::ForceEncryption).await?);
+            .unwrap_or_default());
     let mimefactory = match MimeFactory::from_msg(context, msg.clone()).await {
         Ok(mf) => mf,
         Err(err) => {
@@ -2906,27 +2695,8 @@ async fn create_send_msg_jobs(context: &Context, msg: &mut Message) -> Result<Ve
     let (queued_msg, side_effects) = queued_msg_pair;
 
     if needs_encryption && !is_encrypted {
-        let addr = context.get_primary_self_addr().await?;
-        let text =
-            stock_str::unencrypted_email(context, addr.split('@').nth(1).unwrap_or_default()).await;
-        message::set_msg_failed(context, msg, &text).await?;
-        add_info_msg_with_cmd(
-            context,
-            msg.chat_id,
-            &text,
-            SystemMessage::InvalidUnencryptedMail,
-            Some(msg.timestamp_sort),
-            msg.timestamp_sort,
-            None,
-            None,
-            None,
-        )
-        .await?;
-        bail!(
-            "e2e encryption unavailable {} - {:?}",
-            msg.id,
-            needs_encryption
-        );
+        message::set_msg_failed(context, msg, "Can't send unencrypted messages.").await?;
+        bail!("Can't send unencrypted messages {}", msg.id);
     }
 
     msg.subject.clone_from(&side_effects.subject);
@@ -3571,27 +3341,18 @@ pub async fn get_admin_contact_id(context: &Context, grpid: &str) -> Result<Opti
     Ok(contact_id)
 }
 
-/// Creates an unencrypted group chat.
-pub async fn create_group_unencrypted(context: &Context, name: &str) -> Result<ChatId> {
-    create_group_ext(context, Sync, String::new(), name).await
-}
-
 /// Creates a group chat.
 ///
-/// * `sync` - Whether a multi-device synchronization message should be sent. Ignored for
-///   unencrypted chats currently.
-/// * `grpid` - Group ID. Iff nonempty, the chat is encrypted (with key-contacts).
+/// * `sync` - Whether a multi-device synchronization message should be sent.
+/// * `grpid` - ID that identifies this group. It is the same on all devices of all members.
 /// * `name` - Chat name.
-///
-/// NB: Unencrypted chats with similar names and the same members are merged on other devices, but
-/// usually users don't create such chats and look up the existing one instead, so chat split on the
-/// first device is acceptable.
 pub(crate) async fn create_group_ext(
     context: &Context,
     sync: sync::Sync,
     grpid: String,
     name: &str,
 ) -> Result<ChatId> {
+    ensure!(!grpid.is_empty(), "Can't create group without group ID");
     let mut chat_name = sanitize_single_line(name);
     if chat_name.is_empty() {
         // We can't just fail because the user would lose the work already done in the UI like
@@ -3624,24 +3385,17 @@ pub(crate) async fn create_group_ext(
     chatlist_events::emit_chatlist_changed(context);
     chatlist_events::emit_chatlist_item_changed(context, chat_id);
 
-    if !grpid.is_empty() {
-        // Add "Messages are end-to-end encrypted." message.
-        chat_id.add_e2ee_notice(context, timestamp).await?;
-    }
+    // Add "Messages are end-to-end encrypted." message.
+    chat_id.add_e2ee_notice(context, timestamp).await?;
 
     if !context.get_config_bool(Config::Bot).await?
         && !context.get_config_bool(Config::SkipStartMessages).await?
     {
-        let text = if !grpid.is_empty() {
-            // Add "Others will only see this group after you sent a first message." message.
-            stock_str::new_group_send_first_message(context)
-        } else {
-            // Add "Messages in this chat use classic email and are not encrypted." message.
-            stock_str::chat_unencrypted_explanation(context)
-        };
+        // Add "Others will only see this group after you sent a first message." message.
+        let text = stock_str::new_group_send_first_message(context);
         chat_id.add_start_info_message(context, &text).await?;
     }
-    if let (true, true) = (sync.into(), !grpid.is_empty()) {
+    if sync.into() {
         let id = SyncId::Grpid(grpid);
         let action = SyncAction::CreateGroupEncrypted(chat_name);
         self::sync(context, id, action).await.log_err(context).ok();
@@ -3863,7 +3617,7 @@ pub(crate) async fn remove_from_chat_contacts_table(
 ///
 /// Note that if we call this function,
 /// and then receive a message from another device
-/// that doesn't know that this this member was removed
+/// that doesn't know that this member was removed
 /// then the group membership algorithm will wrongly re-add this member.
 pub(crate) async fn remove_from_chat_contacts_table_without_trace(
     context: &Context,
@@ -3920,16 +3674,10 @@ pub(crate) async fn add_contact_to_chat_ext(
         chat.typ != Chattype::OutBroadcast || contact_id != ContactId::SELF,
         "Cannot add SELF to broadcast channel."
     );
-    match chat.is_encrypted(context).await? {
-        true => ensure!(
-            contact.is_key_contact(),
-            "Only key-contacts can be added to encrypted chats"
-        ),
-        false => ensure!(
-            !contact.is_key_contact(),
-            "Only address-contacts can be added to unencrypted chats"
-        ),
-    }
+    ensure!(
+        contact.is_key_contact(),
+        "Only key-contacts can be added to chats"
+    );
 
     if !chat.is_self_in_chat(context).await? {
         context.emit_event(EventType::ErrorSelfNotInGroup(
@@ -4047,7 +3795,7 @@ ORDER BY timestamp DESC, id DESC -- final ORDER BY is needed as UNION does not g
             (
                 chat_id,
                 Viewtype::Webxdc,
-                constants::N_MSGS_TO_NEW_BROADCAST_MEMBER,
+                constants::N_MSGS_TO_NEW_BROADCAST_MEMBER as u32,
                 ContactId::INFO,
             ),
             |row: &rusqlite::Row| Ok(row.get::<_, MsgId>(0)?),
@@ -4418,10 +4166,7 @@ async fn rename_ext(
     let chat = Chat::load_from_db(context, chat_id).await?;
     let mut msg = Message::new(Viewtype::default());
 
-    if chat.typ == Chattype::Group
-        || chat.typ == Chattype::Mailinglist
-        || chat.typ == Chattype::OutBroadcast
-    {
+    if chat.typ == Chattype::Group || chat.typ == Chattype::OutBroadcast {
         if chat.name == new_name {
             success = true;
         } else if !chat.is_self_in_chat(context).await? {
@@ -4443,10 +4188,7 @@ async fn rename_ext(
                     (&new_name, normalize_text(&new_name), chat_id),
                 )
                 .await?;
-            if chat.is_promoted()
-                && !chat.is_mailing_list()
-                && sanitize_single_line(&chat.name) != new_name
-            {
+            if chat.is_promoted() && sanitize_single_line(&chat.name) != new_name {
                 msg.viewtype = Viewtype::Text;
                 msg.text = if chat.typ == Chattype::OutBroadcast {
                     stock_str::msg_broadcast_name_changed(context, &chat.name, &new_name)
@@ -4803,7 +4545,7 @@ pub(crate) async fn resend_msgs_ext(
             msg.param.set(Param::Arg4, to_fingerprint.clone());
             if let Some(json) = broadcast_reactions::render_json(context, &[msg.id]).await? {
                 // The returned reaction array for the message may be empty,
-                // so rejoining members get reactions cleared as neccessary.
+                // so rejoining members get reactions cleared as necessary.
                 msg.param.set(Param::BroadcastReactions, json);
             }
         }
@@ -4874,6 +4616,7 @@ pub(crate) async fn get_chat_id_by_grpid(
     context: &Context,
     grpid: &str,
 ) -> Result<Option<(ChatId, Blocked)>> {
+    ensure!(!grpid.is_empty(), "Can't lookup empty group ID");
     context
         .sql
         .query_row_optional(
@@ -5055,8 +4798,10 @@ pub(crate) async fn add_info_msg_with_cmd(
     parent: Option<&Message>,
     from_id: Option<ContactId>,
     added_removed_id: Option<ContactId>,
+    // Message-ID to use or None to create one
+    rfc724_mid: Option<&str>,
 ) -> Result<MsgId> {
-    let rfc724_mid = create_outgoing_rfc724_mid();
+    let rfc724_mid = rfc724_mid.map_or_else(create_outgoing_rfc724_mid, str::to_string);
     let ephemeral_timer = chat_id.get_ephemeral_timer(context).await?;
 
     let mut param = Params::new();
@@ -5117,6 +4862,7 @@ pub(crate) async fn add_info_msg(context: &Context, chat_id: ChatId, text: &str)
         None,
         None,
         None,
+        None,
     )
     .await
 }
@@ -5139,48 +4885,6 @@ pub(crate) async fn update_msg_text_and_timestamp(
     Ok(())
 }
 
-/// Set chat contacts by their addresses creating the corresponding contacts if necessary.
-async fn set_contacts_by_addrs(context: &Context, id: ChatId, addrs: &[String]) -> Result<()> {
-    let chat = Chat::load_from_db(context, id).await?;
-    ensure!(
-        !chat.is_encrypted(context).await?,
-        "Cannot add address-contacts to encrypted chat {id}"
-    );
-    ensure!(
-        chat.typ == Chattype::OutBroadcast,
-        "{id} is not a broadcast list",
-    );
-    let mut contacts = BTreeSet::new();
-    for addr in addrs {
-        let contact_addr = ContactAddress::new(addr)?;
-        let contact = Contact::add_or_lookup(context, "", &contact_addr, Origin::Hidden)
-            .await?
-            .0;
-        contacts.insert(contact);
-    }
-    let contacts_old = BTreeSet::<ContactId>::from_iter(get_chat_contacts(context, id).await?);
-    if contacts == contacts_old {
-        return Ok(());
-    }
-    context
-        .sql
-        .transaction(move |transaction| {
-            transaction.execute("DELETE FROM chats_contacts WHERE chat_id=?", (id,))?;
-
-            // We do not care about `add_timestamp` column
-            // because timestamps are not used for broadcast channels.
-            let mut statement = transaction
-                .prepare("INSERT INTO chats_contacts (chat_id, contact_id) VALUES (?, ?)")?;
-            for contact_id in &contacts {
-                statement.execute((id, contact_id))?;
-            }
-            Ok(())
-        })
-        .await?;
-    context.emit_event(EventType::ChatModified(id));
-    Ok(())
-}
-
 /// Set chat contacts by their fingerprints creating the corresponding contacts if necessary.
 ///
 /// `fingerprint_addrs` is a list of pairs of fingerprint and address.
@@ -5190,10 +4894,6 @@ async fn set_contacts_by_fingerprints(
     fingerprint_addrs: &[(String, String)],
 ) -> Result<()> {
     let chat = Chat::load_from_db(context, id).await?;
-    ensure!(
-        chat.is_encrypted(context).await?,
-        "Cannot add key-contacts to unencrypted chat {id}"
-    );
     ensure!(
         matches!(chat.typ, Chattype::Group | Chattype::OutBroadcast),
         "{id} is not a group or broadcast",
@@ -5270,6 +4970,8 @@ pub(crate) enum SyncAction {
     CreateGroupEncrypted(String),
     Rename(String),
     /// Set chat contacts by their addresses.
+    ///
+    /// Deprecated, ignored when received.
     SetContacts(Vec<String>),
     /// Set chat contacts by their fingerprints.
     ///
@@ -5385,7 +5087,10 @@ impl Context {
             SyncAction::SetDescription(to) => {
                 set_chat_description_ext(self, Nosync, chat_id, to).await
             }
-            SyncAction::SetContacts(addrs) => set_contacts_by_addrs(self, chat_id, addrs).await,
+            SyncAction::SetContacts(_addrs) => {
+                // Ignored, we don't have address-contacts anymore.
+                Ok(())
+            }
             SyncAction::SetPgpContacts(fingerprint_addrs) => {
                 set_contacts_by_fingerprints(self, chat_id, fingerprint_addrs).await
             }

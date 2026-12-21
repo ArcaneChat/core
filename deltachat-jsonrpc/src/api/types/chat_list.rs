@@ -24,7 +24,9 @@ pub enum ChatListItemFetchResult {
     ChatListItem {
         id: u32,
         name: String,
+        /// deprecated 2026-01, use profile_image instead
         avatar_path: Option<String>,
+        profile_image: Option<String>,
         color: String,
         chat_type: JsonrpcChatType,
         last_updated: Option<i64>,
@@ -32,38 +34,20 @@ pub enum ChatListItemFetchResult {
         summary_text2: String,
         summary_status: u32,
 
-        /// True if the chat is encrypted.
-        /// This means that all messages in the chat are encrypted,
-        /// and all contacts in the chat are "key-contacts",
-        /// i.e. identified by the PGP key fingerprint.
-        ///
-        /// False if the chat is unencrypted.
-        /// This means that all messages in the chat are unencrypted,
-        /// and all contacts in the chat are "address-contacts",
-        /// i.e. identified by the email address.
-        /// The UI should mark this chat e.g. with a mail-letter icon.
-        ///
-        /// Unencrypted groups are called "ad-hoc groups"
-        /// and the user can't add/remove members,
-        /// create a QR invite code,
-        /// or set an avatar.
-        /// These options should therefore be disabled in the UI.
-        ///
-        /// Note that it can happen that an encrypted chat
-        /// contains unencrypted messages that were received in core <= v1.159.*
-        /// and vice versa.
-        ///
-        /// See also `is_key_contact` on `Contact`.
-        is_encrypted: bool,
         /// deprecated 2025-07, use chat_type instead
         is_group: bool,
         fresh_message_counter: usize,
         is_self_talk: bool,
         is_device_talk: bool,
         is_sending_location: bool,
+        /// deprecated 2026-01, load the chat and check `self_in_group` instead
         is_self_in_group: bool,
+        /// deprecated 2026-01, use archived instead
         is_archived: bool,
+        archived: bool,
+        /// deprecated 2026-01, use pinned instead
         is_pinned: bool,
+        pinned: bool,
         is_muted: bool,
         is_contact_request: bool,
         /// contact id if this is a dm chat (for view profile entry in context menu)
@@ -103,7 +87,7 @@ pub(crate) async fn get_chat_list_item_by_id(
 
     let visibility = chat.get_visibility();
 
-    let avatar_path = chat
+    let profile_image = chat
         .get_profile_image(ctx)
         .await?
         .map(|path| path.to_str().unwrap_or("invalid/path").to_owned());
@@ -146,21 +130,23 @@ pub(crate) async fn get_chat_list_item_by_id(
     Ok(ChatListItemFetchResult::ChatListItem {
         id: chat_id.to_u32(),
         name: chat.get_name().to_owned(),
-        avatar_path,
+        profile_image: profile_image.clone(),
+        avatar_path: profile_image.clone(),
         color,
         chat_type: chat.get_type().into(),
         last_updated,
         summary_text1,
         summary_text2,
         summary_status: summary.state.to_u32().expect("impossible"), // idea and a function to transform the constant to strings? or return string enum
-        is_encrypted: chat.is_encrypted(ctx).await?,
         is_group: chat.get_type() == Chattype::Group,
         fresh_message_counter,
         is_self_talk: chat.is_self_talk(),
         is_device_talk: chat.is_device_talk(),
         is_self_in_group: chat.is_self_in_chat(ctx).await?,
         is_sending_location: chat.is_sending_locations(),
+        archived: visibility == ChatVisibility::Archived,
         is_archived: visibility == ChatVisibility::Archived,
+        pinned: visibility == ChatVisibility::Pinned,
         is_pinned: visibility == ChatVisibility::Pinned,
         is_muted: chat.is_muted(),
         is_contact_request: chat.is_contact_request(),

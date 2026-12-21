@@ -74,10 +74,8 @@ use tokio::time::timeout;
 
 use crate::chat::{ChatId, ChatIdBlocked, send_msg};
 use crate::chat::{Chat, admin_group_fingerprint};
-use crate::config::Config;
 use crate::contact::ContactId;
 use crate::context::Context;
-use crate::download::DownloadState;
 use crate::events::EventType;
 use crate::log::{LogExt, warn};
 use crate::message::{Message, MessageState, MsgId, Viewtype};
@@ -435,7 +433,7 @@ pub(crate) async fn delete_expired_messages(context: &Context, now: i64) -> Resu
         let (msgs_changed, webxdc_deleted, pinned_chat_ids) = context
             .sql
             .transaction(|transaction| {
-                let mut msgs_changed = Vec::with_capacity(rows.len());
+                let mut msgs_changed = BTreeSet::new();
                 let mut webxdc_deleted = Vec::new();
 
                 // IDs of the chats in which pinned messages were deleted.
@@ -451,13 +449,29 @@ SELECT ?1, rfc724_mid, pre_rfc724_mid, timestamp, ? FROM msgs WHERE id=?1
                 )?;
                 let mut del_location_stmt =
                     transaction.prepare("DELETE FROM locations WHERE independent=1 AND id=?")?;
+                let mut info_msgs_stmt = transaction.prepare(
+                    "SELECT id FROM msgs WHERE chat_id=? AND to_id=? AND mime_in_reply_to=
+                     (SELECT rfc724_mid FROM msgs WHERE id=?)",
+                )?;
                 for (msg_id, chat_id, viewtype, is_pinned, location_id) in rows {
+                    if viewtype == Viewtype::Webxdc {
+                        // delete webxdc info messages together with their webxdc instance
+                        let info_msg_ids = info_msgs_stmt
+                            .query_map((chat_id, ContactId::INFO, msg_id), |row| {
+                                row.get::<_, MsgId>(0)
+                            })?;
+                        for info_msg_id in info_msg_ids {
+                            let info_msg_id = info_msg_id?;
+                            del_msg_stmt.execute((info_msg_id, ChatId::TRASH))?;
+                            msgs_changed.insert((chat_id, info_msg_id));
+                        }
+                    }
                     del_msg_stmt.execute((msg_id, ChatId::TRASH))?;
                     if location_id > 0 {
                         del_location_stmt.execute((location_id,))?;
                     }
 
-                    msgs_changed.push((chat_id, msg_id));
+                    msgs_changed.insert((chat_id, msg_id));
                     if viewtype == Viewtype::Webxdc {
                         webxdc_deleted.push(msg_id)
                     }
@@ -630,45 +644,6 @@ pub(crate) async fn ephemeral_loop(context: &Context, interrupt_receiver: Receiv
     }
 }
 
-/// Driven by `imap`: with `bcc_self` off and `force_encryption` on core deletes downloaded
-/// messages from the server and their `imap` rows with them, leaving rows only for messages
-/// it does not download.
-const MARK_DOWNLOADED_FOR_DELETION: &str = "
-    UPDATE imap
-    SET target=''
-    WHERE transport_id=?1 AND target!=''
-    AND (EXISTS (
-            SELECT 1 FROM msgs
-            WHERE rfc724_mid=imap.rfc724_mid
-              AND id>9
-              AND ((ephemeral_timestamp!=0 AND ephemeral_timestamp<=?2) OR download_state=?3))
-        OR EXISTS (
-            SELECT 1 FROM msgs
-            WHERE pre_rfc724_mid=imap.rfc724_mid
-              AND pre_rfc724_mid!=''
-              AND id>9))";
-
-/// Driven by `imap` like [`MARK_DOWNLOADED_FOR_DELETION`]: with `bcc_self` and
-/// `force_encryption` off core deletes only encrypted and expired messages from the server,
-/// so the rows of other messages remain.
-const MARK_ENCRYPTED_FOR_DELETION: &str = "
-    UPDATE imap
-    SET target=''
-    WHERE transport_id=?1 AND target!=''
-    AND (EXISTS (
-            SELECT 1 FROM msgs
-            WHERE rfc724_mid=imap.rfc724_mid
-              AND id>9
-              AND ((ephemeral_timestamp!=0 AND ephemeral_timestamp<=?2) OR
-                   ((param GLOB '*\nc=1*' OR param GLOB 'c=1*') AND download_state=?3)))
-        OR EXISTS (
-            SELECT 1 FROM msgs
-            WHERE pre_rfc724_mid=imap.rfc724_mid
-              AND pre_rfc724_mid!=''
-              AND id>9
-              AND ((ephemeral_timestamp!=0 AND ephemeral_timestamp<=?2) OR
-                   (param GLOB '*\nc=1*' OR param GLOB 'c=1*'))))";
-
 /// Driven by `msgs_index8`: in multi-device mode core leaves downloaded messages on the server,
 /// so the `imap` table keeps a row for every message core has not deleted there.
 const MARK_EXPIRED_FOR_DELETION: &str = "
@@ -692,51 +667,11 @@ pub(crate) async fn delete_expired_imap_messages(
     context: &Context,
     transport_id: u32,
 ) -> Result<()> {
-    let now = time();
-
-    let bcc_self = context.get_config_bool(Config::BccSelf).await?;
-    if should_delete_all_downloaded_messages(context).await? {
-        // This is the only device using this relay.
-        // Mark all downloaded messages for deletion, because they are not needed anymore.
-        //
-        // For pre- and post-messages, `rfc724_mid` contains the post-message's Message-Id.
-        // The pre-message's Message-Id is in pre_rfc724_mid, if it exists.
-        //
-        // Pre-messages can be deleted even if the message wasn't fully downloaded yet,
-        // because it's only the post-message that hasn't been downloaded.
-        context
-            .sql
-            .execute(
-                MARK_DOWNLOADED_FOR_DELETION,
-                (transport_id, now, DownloadState::Done),
-            )
-            .await?;
-    } else if bcc_self {
-        // There may be other devices using this relay,
-        // either because there is multi-device or because this is a classical email server.
-        // Only delete expired ephemeral messages.
-        context
-            .sql
-            .execute(MARK_EXPIRED_FOR_DELETION, (transport_id, now))
-            .await?;
-    } else {
-        // Single device, but unencrypted messages are allowed.
-        // Delete all expired and encrypted messages.
-        context
-            .sql
-            .execute(
-                MARK_ENCRYPTED_FOR_DELETION,
-                (transport_id, now, DownloadState::Done),
-            )
-            .await?;
-    }
-
+    context
+        .sql
+        .execute(MARK_EXPIRED_FOR_DELETION, (transport_id, time()))
+        .await?;
     Ok(())
-}
-
-pub(crate) async fn should_delete_all_downloaded_messages(context: &Context) -> Result<bool> {
-    Ok(!context.get_config_bool(Config::BccSelf).await?
-        && context.get_config_bool(Config::ForceEncryption).await?)
 }
 
 /// Start ephemeral timers for seen messages if they are not started

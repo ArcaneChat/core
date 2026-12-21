@@ -84,7 +84,7 @@ pub struct ReactionFrequency {
     pub reaction: Reaction,
 
     /// Number of contacts that reacted with this emoji.
-    pub count: usize,
+    pub count: u32,
 
     /// True if `ContactId::SELF` is among the contacts that reacted with this emoji.
     pub is_from_self: bool,
@@ -420,7 +420,7 @@ pub(crate) async fn apply_pending_reactions(
 /// sorted in descending order of frequency.
 fn calc_frequencies(by_contact: &BTreeMap<ContactId, Reaction>) -> Vec<ReactionFrequency> {
     let mut self_reaction = Reaction::new("");
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut counts: BTreeMap<&str, u32> = BTreeMap::new();
     for (contact_id, reaction) in by_contact {
         let count = counts.entry(reaction.as_str()).or_insert(0);
         *count = count.saturating_add(1);
@@ -539,10 +539,10 @@ mod tests {
     use crate::chat::{forward_msgs, get_chat_msgs, marknoticed_chat, send_text_msg};
     use crate::chatlist::Chatlist;
     use crate::config::Config;
-    use crate::contact::Contact;
+
     use crate::key::{load_self_public_key, load_self_secret_key};
     use crate::message::{MessageState, Viewtype, delete_msgs, markseen_msgs};
-    use crate::pgp::{SeipdVersion, pk_encrypt};
+    use crate::pgp::{SeipdVersion, pgp_time, pk_encrypt};
     use crate::receive_imf::receive_imf;
     use crate::sql::housekeeping;
     use crate::test_utils;
@@ -1086,8 +1086,9 @@ Content-Disposition: reaction\n\
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_reaction_forwarded_summary() -> Result<()> {
-        let alice = TestContext::new_alice().await;
-        alice.allow_unencrypted().await?;
+        let mut tcm = TestContextManager::new();
+        let alice = tcm.alice().await;
+        let bob = tcm.bob().await;
 
         // Alice adds a message to "Saved Messages"
         let self_chat = alice.get_self_chat().await;
@@ -1102,8 +1103,7 @@ Content-Disposition: reaction\n\
         assert_eq!(reactions.by_contact.len(), 1);
 
         // Alice forwards that message to Bob: Reactions are not forwarded, the message is prefixed by "Forwarded".
-        let bob_id = Contact::create(&alice, "", "bob@example.net").await?;
-        let bob_chat_id = ChatId::create_for_contact(&alice, bob_id).await?;
+        let bob_chat_id = alice.create_chat(&bob).await.id;
         forward_msgs(&alice, &[msg_id], bob_chat_id).await?;
         assert_summary(&alice, "Forwarded: foo").await; // forwarded messages are prefixed
         let chatlist = Chatlist::try_load(&alice, 0, None, None).await.unwrap();
@@ -1238,6 +1238,7 @@ Content-Transfer-Encoding: base64\r
         let public_keys_for_encryption = vec![alice_public_key, bob_public_key];
         let compress = true;
         let encrypted_payload = pk_encrypt(
+            pgp_time(),
             plain_text.as_bytes().to_vec(),
             public_keys_for_encryption,
             Some(&alice_secret_key),

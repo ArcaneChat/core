@@ -287,7 +287,9 @@ impl Context {
     }
 
     pub(crate) fn build_sync_part(&self, json: String) -> MimePart<'static> {
-        MimePart::new("application/json", json).attachment("multi-device-sync.json")
+        MimePart::new("application/json", json)
+            .attachment("multi-device-sync.json")
+            .transfer_encoding("binary")
     }
 
     /// Takes a JSON string created by `build_sync_json()`
@@ -702,7 +704,7 @@ mod tests {
 
         // the same sync message sent to bob must not be executed
         let bob = TestContext::new_bob().await;
-        bob.recv_msg_trash(&sent_msg).await;
+        bob.recv_msg_ignored(&sent_msg).await;
         assert!(!token::exists(&bob, token::Namespace::Auth, "testtoken").await?);
 
         bob.assert_warn("missing key").await;
@@ -816,25 +818,6 @@ mod tests {
         tcm.exec_securejoin_qr(fiona, alice2, &qr).await;
         let msg = fiona.get_last_msg().await;
         assert_eq!(msg.text, "You were added by alice@example.org.");
-        Ok(())
-    }
-
-    /// Tests that "force encryption" setting is synced.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_sync_force_encryption() -> Result<()> {
-        let mut tcm = TestContextManager::new();
-        let alice = &tcm.alice().await;
-        let alice2 = &tcm.alice().await;
-        alice.set_config_bool(Config::SyncMsgs, true).await?;
-        alice2.set_config_bool(Config::SyncMsgs, true).await?;
-
-        assert_eq!(alice.get_config_bool(Config::ForceEncryption).await?, true);
-        alice2
-            .set_config_bool(Config::ForceEncryption, false)
-            .await?;
-        test_utils::sync(alice2, alice).await;
-        assert_eq!(alice.get_config_bool(Config::ForceEncryption).await?, false);
-
         Ok(())
     }
 }

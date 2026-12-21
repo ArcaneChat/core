@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result, ensure};
 use deltachat_contact_tools::{
-    ContactAddress, addr_cmp, addr_normalize, may_be_valid_addr, sanitize_bidi_characters,
+    ContactAddress, addr_normalize, may_be_valid_addr, sanitize_bidi_characters,
     sanitize_single_line,
 };
 use mailparse::SingleInfo;
@@ -26,7 +26,7 @@ use crate::download::{DownloadState, msg_is_downloaded_for};
 use crate::ephemeral::{Timer as EphemeralTimer, stock_ephemeral_timer_changed};
 use crate::events::EventType;
 use crate::headerdef::HeaderDef;
-use crate::imap::{GENERATED_PREFIX, markseen_on_imap_table};
+use crate::imap::{GENERATED_PREFIX, mark_msg_for_deletion, markseen_on_imap_table};
 use crate::key::{DcKey, Fingerprint, SignedPublicKey};
 use crate::key::{
     load_self_public_key, load_self_public_key_opt, self_fingerprint, self_fingerprint_opt,
@@ -43,7 +43,6 @@ use crate::peer_channels::{add_gossip_peer_from_header, insert_topic_stub, iroh_
 use crate::pinned_messages::handle_pinned_state_from_wire;
 use crate::reaction::broadcast_reactions::receive_broadcast_reactions;
 use crate::reaction::{Reaction, set_msg_reaction};
-use crate::rusqlite::OptionalExtension;
 use crate::securejoin::{
     self, get_secure_join_step, handle_securejoin_handshake, observe_securejoin_on_other_device,
 };
@@ -52,9 +51,7 @@ use crate::smtp::msg_has_pending_smtp_job;
 use crate::stats::STATISTICS_BOT_EMAIL;
 use crate::stock_str;
 use crate::sync::Sync::*;
-use crate::tools::{
-    self, buf_compress, normalize_text, remove_subject_prefix, validate_broadcast_secret,
-};
+use crate::tools::{self, buf_compress, normalize_text, validate_broadcast_secret};
 use crate::{chatlist_events, ensure_and_debug_assert, ensure_and_debug_assert_eq, location};
 use crate::{logged_debug_assert, mimeparser};
 
@@ -122,28 +119,6 @@ enum ChatAssignment {
     /// or a key-contact.
     MailingListOrBroadcast,
 
-    /// Group chat without a Group ID.
-    ///
-    /// This is not encrypted.
-    AdHocGroup,
-
-    /// Assign the message to existing chat
-    /// with a known `chat_id`.
-    ExistingChat {
-        /// ID of existing chat
-        /// which the message should be assigned to.
-        chat_id: ChatId,
-
-        /// Whether existing chat is blocked.
-        /// This is loaded together with a chat ID
-        /// reduce the number of database calls.
-        ///
-        /// We may want to unblock the chat
-        /// after adding the message there
-        /// if the chat is currently blocked.
-        chat_id_blocked: Blocked,
-    },
-
     /// Single chat with a single contact.
     ///
     /// The chat may be encrypted or not,
@@ -186,9 +161,8 @@ pub(crate) async fn receive_imf_from_inbox(
 async fn get_to_and_past_contact_ids(
     context: &Context,
     mime_parser: &MimeMessage,
-    chat_assignment: &mut ChatAssignment,
+    chat_assignment: &ChatAssignment,
     parent_message: &Option<Message>,
-    incoming_origin: Origin,
 ) -> Result<(Vec<Option<ContactId>>, Vec<Option<ContactId>>)> {
     // `None` means that the chat is encrypted,
     // but we were not able to convert the address
@@ -208,7 +182,7 @@ async fn get_to_and_past_contact_ids(
     //
     // Note that this is not necessarily the chat we want to assign the message to.
     // In case of an outgoing private reply to a group message we may
-    // lookup the address of receipient in the list of addresses used in the group,
+    // lookup the address of recipient in the list of addresses used in the group,
     // but want to assign the message to a single chat.
     let chat_id = match chat_assignment {
         ChatAssignment::Trash => None,
@@ -219,14 +193,6 @@ async fn get_to_and_past_contact_ids(
                 None
             }
         }
-        ChatAssignment::AdHocGroup => {
-            // If we are going to assign a message to ad hoc group,
-            // we can just convert the email addresses
-            // to e-mail address contacts and don't need a `ChatId`
-            // to lookup key-contacts.
-            None
-        }
-        ChatAssignment::ExistingChat { chat_id, .. } => Some(*chat_id),
         ChatAssignment::MailingListOrBroadcast => None,
         ChatAssignment::SingleChat => {
             if !mime_parser.incoming {
@@ -294,67 +260,6 @@ async fn get_to_and_past_contact_ids(
             to_ids = Vec::new();
             past_ids = Vec::new();
         }
-        ChatAssignment::ExistingChat { chat_id, .. } => {
-            let chat = Chat::load_from_db(context, *chat_id).await?;
-            if chat.is_encrypted(context).await? {
-                to_ids = add_or_lookup_key_contacts(
-                    context,
-                    &mime_parser.recipients,
-                    &mime_parser.gossiped_keys,
-                    to_member_fingerprints,
-                    Origin::Hidden,
-                )
-                .await?;
-                past_ids = lookup_key_contacts_fallback_to_chat(
-                    context,
-                    &mime_parser.past_members,
-                    past_member_fingerprints,
-                    Some(*chat_id),
-                )
-                .await?;
-            } else {
-                to_ids = add_or_lookup_contacts_by_address_list(
-                    context,
-                    &mime_parser.recipients,
-                    if !mime_parser.incoming {
-                        Origin::OutgoingTo
-                    } else if incoming_origin.is_known() {
-                        Origin::IncomingTo
-                    } else {
-                        Origin::IncomingUnknownTo
-                    },
-                )
-                .await?;
-
-                past_ids = add_or_lookup_contacts_by_address_list(
-                    context,
-                    &mime_parser.past_members,
-                    Origin::Hidden,
-                )
-                .await?;
-            }
-        }
-        ChatAssignment::AdHocGroup => {
-            to_ids = add_or_lookup_contacts_by_address_list(
-                context,
-                &mime_parser.recipients,
-                if !mime_parser.incoming {
-                    Origin::OutgoingTo
-                } else if incoming_origin.is_known() {
-                    Origin::IncomingTo
-                } else {
-                    Origin::IncomingUnknownTo
-                },
-            )
-            .await?;
-
-            past_ids = add_or_lookup_contacts_by_address_list(
-                context,
-                &mime_parser.past_members,
-                Origin::Hidden,
-            )
-            .await?;
-        }
         // Sometimes, messages are sent just to a single recipient
         // in a broadcast (e.g. securejoin messages).
         // In this case, we need to look them up like in a single chat:
@@ -376,70 +281,37 @@ async fn get_to_and_past_contact_ids(
                 // This is an encrypted single chat.
                 to_ids = pgp_to_ids
             } else {
-                let ids = if mime_parser.was_encrypted() {
-                    let mut recipient_fps = mime_parser
-                        .signature
-                        .as_ref()
-                        .map(|(_, recipient_fps)| recipient_fps.iter().cloned().collect::<Vec<_>>())
-                        .unwrap_or_default();
-                    // If there are extra recipient fingerprints, it may be a non-chat "implicit
-                    // Bcc" message. Fall back to in-chat lookup if so.
-                    if !recipient_fps.is_empty() && recipient_fps.len() <= 2 {
-                        let self_fp = load_self_public_key(context).await?.dc_fingerprint();
-                        recipient_fps.retain(|fp| *fp != self_fp);
-                        if recipient_fps.is_empty() {
-                            vec![Some(ContactId::SELF)]
-                        } else {
-                            add_or_lookup_key_contacts(
-                                context,
-                                &mime_parser.recipients,
-                                &mime_parser.gossiped_keys,
-                                &recipient_fps,
-                                Origin::Hidden,
-                            )
-                            .await?
-                        }
+                let mut recipient_fps = mime_parser
+                    .signature
+                    .as_ref()
+                    .map(|(_, recipient_fps)| recipient_fps.iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                // If there are extra recipient fingerprints, it may be a non-chat "implicit
+                // Bcc" message. Fall back to in-chat lookup if so.
+                to_ids = if !recipient_fps.is_empty() && recipient_fps.len() <= 2 {
+                    let self_fp = load_self_public_key(context).await?.dc_fingerprint();
+                    recipient_fps.retain(|fp| *fp != self_fp);
+                    if recipient_fps.is_empty() {
+                        vec![Some(ContactId::SELF)]
                     } else {
-                        lookup_key_contacts_fallback_to_chat(
+                        add_or_lookup_key_contacts(
                             context,
                             &mime_parser.recipients,
-                            to_member_fingerprints,
-                            chat_id,
+                            &mime_parser.gossiped_keys,
+                            &recipient_fps,
+                            Origin::Hidden,
                         )
                         .await?
                     }
                 } else {
-                    vec![]
-                };
-                if mime_parser.was_encrypted() && !ids.contains(&None)
-                // Prefer creating PGP chats if there are any key-contacts. At least this prevents
-                // from replying unencrypted. Otherwise downgrade to a non-replyable ad-hoc group.
-                || ids
-                    .iter()
-                    .any(|&c| c.is_some() && c != Some(ContactId::SELF))
-                {
-                    to_ids = ids;
-                } else {
-                    if mime_parser.was_encrypted() {
-                        warn!(
-                            context,
-                            "No key-contact looked up. Downgrading to AdHocGroup."
-                        );
-                        *chat_assignment = ChatAssignment::AdHocGroup;
-                    }
-                    to_ids = add_or_lookup_contacts_by_address_list(
+                    lookup_key_contacts_fallback_to_chat(
                         context,
                         &mime_parser.recipients,
-                        if !mime_parser.incoming {
-                            Origin::OutgoingTo
-                        } else if incoming_origin.is_known() {
-                            Origin::IncomingTo
-                        } else {
-                            Origin::IncomingUnknownTo
-                        },
+                        to_member_fingerprints,
+                        chat_id,
                     )
-                    .await?;
-                }
+                    .await?
+                };
             }
 
             past_ids = add_or_lookup_contacts_by_address_list(
@@ -521,15 +393,16 @@ pub(crate) async fn receive_imf_inner(
         // and no `last_seen` update lighting up an online dot.
         // This is also how keyupdates are trashed, see `crate::keyupdate`.
         info!(context, "Report without message reference (TRASH).");
-        return trash().await;
+        let received_msg = trash().await?;
+        if !context.get_config_bool(Config::BccSelf).await? {
+            mark_msg_for_deletion(context, rfc724_mid).await?;
+        }
+        return Ok(received_msg);
     }
 
-    if !mime_parser.was_encrypted()
-        && mime_parser.get_header(HeaderDef::SecureJoin).is_none()
-        && context.get_config_bool(Config::ForceEncryption).await?
-    {
+    if !mime_parser.was_encrypted() && mime_parser.get_header(HeaderDef::SecureJoin).is_none() {
         warn!(context, "Fetched unencrypted message, ignoring");
-        return trash().await;
+        return Ok(None);
     }
 
     let rfc724_mid_orig = &mime_parser
@@ -543,9 +416,9 @@ pub(crate) async fn receive_imf_inner(
     {
         warn!(
             context,
-            "Message {rfc724_mid_orig:?} is not intended for us (TRASH)."
+            "Message {rfc724_mid_orig:?} is not intended for us, ignoring."
         );
-        return trash().await;
+        return Ok(None);
     }
     info!(
         context,
@@ -600,7 +473,7 @@ pub(crate) async fn receive_imf_inner(
     // but uses display name of the user whose action generated the notification
     // as the display name.
     let fingerprint = mime_parser.signature.as_ref().map(|(fp, _)| fp);
-    let (from_id, _from_id_blocked, incoming_origin) = match from_field_to_contact_id(
+    let (from_id, _from_id_blocked, _incoming_origin) = match from_field_to_contact_id(
         context,
         &mime_parser.from,
         fingerprint,
@@ -636,16 +509,10 @@ pub(crate) async fn receive_imf_inner(
     )
     .await?;
 
-    let mut chat_assignment =
-        decide_chat_assignment(context, &mime_parser, &parent_message, rfc724_mid, from_id).await?;
-    let (to_ids, past_ids) = get_to_and_past_contact_ids(
-        context,
-        &mime_parser,
-        &mut chat_assignment,
-        &parent_message,
-        incoming_origin,
-    )
-    .await?;
+    let chat_assignment = decide_chat_assignment(context, &mime_parser, rfc724_mid).await?;
+    let (to_ids, past_ids) =
+        get_to_and_past_contact_ids(context, &mime_parser, &chat_assignment, &parent_message)
+            .await?;
 
     let received_msg;
     if let Some(_step) = get_secure_join_step(&mime_parser) {
@@ -706,19 +573,12 @@ pub(crate) async fn receive_imf_inner(
             !mime_parser.parts.iter().all(|part| part.is_reaction)
         };
 
-        let to_id = if mime_parser.incoming {
-            ContactId::SELF
-        } else {
-            to_ids.first().copied().flatten().unwrap_or(ContactId::SELF)
-        };
-
         let (chat_id, chat_id_blocked, is_created) = do_chat_assignment(
             context,
             &chat_assignment,
             from_id,
             &to_ids,
             &past_ids,
-            to_id,
             allow_creation,
             &mut mime_parser,
             parent_message,
@@ -817,7 +677,7 @@ pub(crate) async fn receive_imf_inner(
                 && let Some(msg) =
                     Message::load_by_rfc724_mid_optional(context, rfc724_mid_orig).await?
             {
-                // The messsage is a post-message and pre-message exists.
+                // The message is a post-message and pre-message exists.
                 // Assign status update to existing message because just received post-message will be trashed.
                 Some(msg)
             } else {
@@ -917,36 +777,24 @@ pub(crate) async fn receive_imf_inner(
         warn!(context, "Cannot update contact status: {err:#}.");
     }
 
-    // Get user-configured server deletion
     if !received_msg.msg_ids.is_empty() {
-        let target = if received_msg.needs_delete_job {
-            Some("".to_string())
-        } else {
-            None
-        };
-        if target.is_some() || rfc724_mid_orig != rfc724_mid {
-            let target_subst = match &target {
-                Some(_) => "target=?1,",
-                None => "",
-            };
+        if rfc724_mid_orig != rfc724_mid {
             context
                 .sql
                 .execute(
-                    &format!("UPDATE imap SET {target_subst} rfc724_mid=?2 WHERE rfc724_mid=?3"),
-                    (
-                        target.as_deref().unwrap_or_default(),
-                        rfc724_mid_orig,
-                        rfc724_mid,
-                    ),
+                    "UPDATE imap SET rfc724_mid=? WHERE rfc724_mid=?",
+                    (rfc724_mid_orig, rfc724_mid),
                 )
                 .await?;
-            context.scheduler.interrupt_inbox().await;
         }
-        if target.is_none() && !mime_parser.mdn_reports.is_empty() && mime_parser.has_chat_version()
-        {
+
+        if received_msg.needs_delete_job || !context.get_config_bool(Config::BccSelf).await? {
+            mark_msg_for_deletion(context, rfc724_mid_orig).await?;
+        } else if !mime_parser.mdn_reports.is_empty() && mime_parser.has_chat_version() {
             // This is a Delta Chat MDN. Mark as read.
             markseen_on_imap_table(context, rfc724_mid_orig).await?;
         }
+
         if !mime_parser.incoming && !context.get_config_bool(Config::TeamProfile).await? {
             let mut updated_chats = BTreeMap::new();
             let mut archived_chats_maybe_noticed = false;
@@ -1053,9 +901,7 @@ UPDATE msgs SET state=? WHERE
     }
     context.new_msgs_notify.notify_one();
 
-    mime_parser
-        .handle_reports(context, from_id, &mime_parser.parts)
-        .await;
+    mime_parser.handle_mdns(context, from_id).await;
 
     if let Some(is_bot) = mime_parser.is_bot {
         // If the message is auto-generated and was generated by Delta Chat,
@@ -1168,20 +1014,16 @@ pub async fn from_field_to_contact_id(
     }
 }
 
-#[expect(clippy::arithmetic_side_effects)]
 async fn decide_chat_assignment(
     context: &Context,
     mime_parser: &MimeMessage,
-    parent_message: &Option<Message>,
     rfc724_mid: &str,
-    from_id: ContactId,
 ) -> Result<ChatAssignment> {
-    let mut should_trash = if !mime_parser.mdn_reports.is_empty() {
-        info!(context, "Message is an MDN (TRASH).");
+    let mut should_trash = if !mime_parser.was_encrypted() {
+        info!(context, "Unencrypted message (TRASH).");
         true
-    } else if mime_parser.delivery_report.is_some() {
-        info!(context, "Message is a DSN (TRASH).");
-        markseen_on_imap_table(context, rfc724_mid).await.ok();
+    } else if !mime_parser.mdn_reports.is_empty() {
+        info!(context, "Message is an MDN (TRASH).");
         true
     } else if mime_parser.get_header(HeaderDef::ChatEdit).is_some()
         || mime_parser.get_header(HeaderDef::ChatDelete).is_some()
@@ -1294,60 +1136,6 @@ async fn decide_chat_assignment(
         false
     };
 
-    // Decide on the type of chat we assign the message to.
-    //
-    // The chat may not exist yet, i.e. there may be
-    // no database row and ChatId yet.
-    let mut num_recipients = 0;
-    let mut has_self_addr = false;
-
-    if let Some((sender_fingerprint, intended_recipient_fingerprints)) = mime_parser
-        .signature
-        .as_ref()
-        .filter(|(_sender_fingerprint, fps)| !fps.is_empty())
-    {
-        // The message is signed and has intended recipient fingerprints.
-
-        // If the message has intended recipient fingerprint and is not trashed already,
-        // then it is intended for us.
-        has_self_addr = true;
-
-        num_recipients = intended_recipient_fingerprints
-            .iter()
-            .filter(|fp| *fp != sender_fingerprint)
-            .count();
-    } else {
-        // Message has no intended recipient fingerprints
-        // or is not signed, count the `To` field recipients.
-        for recipient in &mime_parser.recipients {
-            has_self_addr |= context.is_self_addr(&recipient.addr).await?;
-            if addr_cmp(&recipient.addr, &mime_parser.from.addr) {
-                continue;
-            }
-            num_recipients += 1;
-        }
-        if from_id != ContactId::SELF && !has_self_addr {
-            num_recipients += 1;
-        }
-    }
-    let mut can_be_single_chat_log = String::new();
-    let mut l = |cond: bool, s: String| {
-        can_be_single_chat_log += &s;
-        cond
-    };
-    let can_be_single_chat = l(
-        num_recipients <= 1,
-        format!("num_recipients={num_recipients}."),
-    ) && (l(from_id != ContactId::SELF, format!(" from_id={from_id}."))
-        || !(l(
-            mime_parser.recipients.is_empty(),
-            format!(" Raw recipients len={}.", mime_parser.recipients.len()),
-        ) || l(has_self_addr, format!(" has_self_addr={has_self_addr}.")))
-        || l(
-            mime_parser.was_encrypted(),
-            format!(" was_encrypted={}.", mime_parser.was_encrypted()),
-        ));
-
     let chat_assignment_log;
     let chat_assignment = if should_trash {
         chat_assignment_log = "".to_string();
@@ -1356,65 +1144,15 @@ async fn decide_chat_assignment(
         chat_assignment_log = "Mailing list header found.".to_string();
         ChatAssignment::MailingListOrBroadcast
     } else if let Some(grpid) = mime_parser.get_chat_group_id() {
-        if mime_parser.was_encrypted() {
-            chat_assignment_log = "Encrypted group message.".to_string();
-            ChatAssignment::GroupChat {
-                grpid: grpid.to_string(),
-            }
-        } else if let Some(parent) = &parent_message {
-            if let Some((chat_id, chat_id_blocked)) =
-                lookup_chat_by_reply(context, mime_parser, parent).await?
-            {
-                // Try to assign to a chat based on In-Reply-To/References.
-                chat_assignment_log = "Unencrypted group reply.".to_string();
-                ChatAssignment::ExistingChat {
-                    chat_id,
-                    chat_id_blocked,
-                }
-            } else {
-                chat_assignment_log = "Unencrypted group reply.".to_string();
-                ChatAssignment::AdHocGroup
-            }
-        } else {
-            // Could be a message from old version
-            // with opportunistic encryption.
-            //
-            // We still want to assign this to a group
-            // even if it had only two members.
-            //
-            // Group ID is ignored, however.
-            chat_assignment_log = "Unencrypted group message, no parent.".to_string();
-            ChatAssignment::AdHocGroup
+        chat_assignment_log = "Group message.".to_string();
+        ChatAssignment::GroupChat {
+            grpid: grpid.to_string(),
         }
-    } else if let Some(parent) = &parent_message {
-        if let Some((chat_id, chat_id_blocked)) =
-            lookup_chat_by_reply(context, mime_parser, parent).await?
-        {
-            // Try to assign to a chat based on In-Reply-To/References.
-            chat_assignment_log = "Reply w/o grpid.".to_string();
-            ChatAssignment::ExistingChat {
-                chat_id,
-                chat_id_blocked,
-            }
-        } else if mime_parser.get_header(HeaderDef::ChatGroupName).is_some() {
-            chat_assignment_log = "Reply with Chat-Group-Name.".to_string();
-            ChatAssignment::AdHocGroup
-        } else if can_be_single_chat {
-            chat_assignment_log = format!("Non-group reply. {can_be_single_chat_log}");
-            ChatAssignment::SingleChat
-        } else {
-            chat_assignment_log = format!("Non-group reply. {can_be_single_chat_log}");
-            ChatAssignment::AdHocGroup
-        }
-    } else if mime_parser.get_header(HeaderDef::ChatGroupName).is_some() {
-        chat_assignment_log = "Message with Chat-Group-Name, no parent.".to_string();
-        ChatAssignment::AdHocGroup
-    } else if can_be_single_chat {
-        chat_assignment_log = format!("Non-group message, no parent. {can_be_single_chat_log}");
-        ChatAssignment::SingleChat
     } else {
-        chat_assignment_log = format!("Non-group message, no parent. {can_be_single_chat_log}");
-        ChatAssignment::AdHocGroup
+        // Messages without group ID sent to multiple recipients, e.g. by a classical MUA,
+        // are also assigned to the single chat.
+        chat_assignment_log = "Message w/o grpid.".to_string();
+        ChatAssignment::SingleChat
     };
 
     if !chat_assignment_log.is_empty() {
@@ -1441,7 +1179,6 @@ async fn do_chat_assignment(
     from_id: ContactId,
     to_ids: &[Option<ContactId>],
     past_ids: &[Option<ContactId>],
-    to_id: ContactId,
     allow_creation: bool,
     mime_parser: &mut MimeMessage,
     parent_message: Option<Message>,
@@ -1513,7 +1250,6 @@ async fn do_chat_assignment(
                         create_or_lookup_mailinglist_or_broadcast(
                             context,
                             allow_creation,
-                            create_blocked,
                             mailinglist_header,
                             from_id,
                             mime_parser,
@@ -1523,31 +1259,6 @@ async fn do_chat_assignment(
                     chat_id = Some(new_chat_id);
                     chat_id_blocked = new_chat_id_blocked;
                     chat_created = new_chat_created;
-
-                    apply_mailinglist_changes(context, mime_parser, new_chat_id).await?;
-                }
-            }
-            ChatAssignment::ExistingChat {
-                chat_id: new_chat_id,
-                chat_id_blocked: new_chat_id_blocked,
-            } => {
-                chat_id = Some(*new_chat_id);
-                chat_id_blocked = *new_chat_id_blocked;
-            }
-            ChatAssignment::AdHocGroup => {
-                if let Some((new_chat_id, new_chat_id_blocked, new_created)) =
-                    lookup_or_create_adhoc_group(
-                        context,
-                        mime_parser,
-                        to_ids,
-                        allow_creation || test_single_chat.is_some(),
-                        create_blocked,
-                    )
-                    .await?
-                {
-                    chat_id = Some(new_chat_id);
-                    chat_id_blocked = new_chat_id_blocked;
-                    chat_created = new_created;
                 }
             }
             ChatAssignment::SingleChat => {}
@@ -1609,7 +1320,7 @@ async fn do_chat_assignment(
         // self-sent messages in Saved Messages with own address in the `To` field.
         // New Delta Chat versions may use empty `To` field
         // with only a single `hidden-recipients` group in this case.
-        let self_sent = to_ids.len() <= 1 && to_id == ContactId::SELF;
+        let self_sent = matches!(to_ids, [] | [Some(ContactId::SELF)]);
 
         match &chat_assignment {
             ChatAssignment::Trash => {
@@ -1635,13 +1346,6 @@ async fn do_chat_assignment(
                     chat_id_blocked = new_chat_id_blocked;
                     chat_created = true;
                 }
-            }
-            ChatAssignment::ExistingChat {
-                chat_id: new_chat_id,
-                chat_id_blocked: new_chat_id_blocked,
-            } => {
-                chat_id = Some(*new_chat_id);
-                chat_id_blocked = *new_chat_id_blocked;
             }
             ChatAssignment::MailingListOrBroadcast => {
                 // Check if the message belongs to a broadcast channel
@@ -1678,26 +1382,10 @@ async fn do_chat_assignment(
                     }
                 }
             }
-            ChatAssignment::AdHocGroup => {
-                if let Some((new_chat_id, new_chat_id_blocked, new_chat_created)) =
-                    lookup_or_create_adhoc_group(
-                        context,
-                        mime_parser,
-                        to_ids,
-                        allow_creation,
-                        Blocked::Not,
-                    )
-                    .await?
-                {
-                    chat_id = Some(new_chat_id);
-                    chat_id_blocked = new_chat_id_blocked;
-                    chat_created = new_chat_created;
-                }
-            }
             ChatAssignment::SingleChat => {}
         }
 
-        if !to_ids.is_empty() {
+        if let Some(&Some(to_id)) = to_ids.first() {
             if chat_id.is_none() && allow_creation {
                 let to_contact = Contact::get_by_id(context, to_id).await?;
                 if let Some(list_id) = to_contact.param.get(Param::ListId) {
@@ -1828,7 +1516,6 @@ async fn add_parts(
     let mut group_changes = match chat.typ {
         _ if chat.id.is_special() => GroupChangesInfo::default(),
         Chattype::Single => GroupChangesInfo::default(),
-        Chattype::Mailinglist => GroupChangesInfo::default(),
         Chattype::OutBroadcast => {
             apply_out_broadcast_changes(context, mime_parser, &mut chat, from_id).await?
         }
@@ -1967,6 +1654,7 @@ async fn add_parts(
                         None,
                         None,
                         None,
+                        None,
                     )
                     .await?;
                 }
@@ -2076,6 +1764,7 @@ async fn add_parts(
             None,
             None,
             added_removed_id,
+            None,
         )
         .await?;
     }
@@ -2661,195 +2350,8 @@ async fn save_locations(
     Ok(())
 }
 
-async fn lookup_chat_by_reply(
-    context: &Context,
-    mime_parser: &MimeMessage,
-    parent: &Message,
-) -> Result<Option<(ChatId, Blocked)>> {
-    // If the message is encrypted and has group ID,
-    // lookup by reply should never be needed
-    // as we can directly assign the message to the chat
-    // by its group ID.
-    ensure_and_debug_assert!(
-        mime_parser.get_chat_group_id().is_none() || !mime_parser.was_encrypted(),
-        "Encrypted message has group ID {}",
-        mime_parser.get_chat_group_id().unwrap_or_default(),
-    );
-
-    // Try to assign message to the same chat as the parent message.
-    let Some(parent_chat_id) = ChatId::lookup_by_message(parent) else {
-        return Ok(None);
-    };
-
-    // If this was a private message just to self, it was probably a private reply.
-    // It should not go into the group then, but into the private chat.
-    if is_probably_private_reply(context, mime_parser, parent_chat_id).await? {
-        return Ok(None);
-    }
-
-    // If the parent chat is a single chat, and the sender added
-    // a new person to TO/CC, then the message should not go to the single chat, but to a
-    // newly created ad-hoc group.
-    let parent_chat = Chat::load_from_db(context, parent_chat_id).await?;
-    if parent_chat.typ == Chattype::Single && mime_parser.recipients.len() > 1 {
-        return Ok(None);
-    }
-
-    // Do not assign unencrypted messages to encrypted chats.
-    if parent_chat.is_encrypted(context).await? && !mime_parser.was_encrypted() {
-        return Ok(None);
-    }
-
-    info!(
-        context,
-        "Assigning message to {parent_chat_id} as it's a reply to {}.", parent.rfc724_mid
-    );
-    Ok(Some((parent_chat.id, parent_chat.blocked)))
-}
-
-async fn lookup_or_create_adhoc_group(
-    context: &Context,
-    mime_parser: &MimeMessage,
-    to_ids: &[Option<ContactId>],
-    allow_creation: bool,
-    create_blocked: Blocked,
-) -> Result<Option<(ChatId, Blocked, bool)>> {
-    if mime_parser.decryption_error.is_some() {
-        warn!(
-            context,
-            "Not creating ad-hoc group for message that cannot be decrypted."
-        );
-        return Ok(None);
-    }
-
-    // Lookup address-contact by the From address.
-    let fingerprint = None;
-    let find_key_contact_by_addr = false;
-    let prevent_rename = should_prevent_rename(mime_parser);
-    let (from_id, _from_id_blocked, _incoming_origin) = from_field_to_contact_id(
-        context,
-        &mime_parser.from,
-        fingerprint,
-        prevent_rename,
-        find_key_contact_by_addr,
-    )
-    .await?
-    .context("Cannot lookup address-contact by the From field")?;
-
-    let grpname = mime_parser
-        .get_header(HeaderDef::ChatGroupName)
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            mime_parser
-                .get_subject()
-                .map(|s| remove_subject_prefix(&s))
-                .unwrap_or_else(|| "👥📧".to_string())
-        });
-    let to_ids: Vec<ContactId> = to_ids.iter().filter_map(|x| *x).collect();
-    let mut contact_ids = BTreeSet::<ContactId>::from_iter(to_ids.iter().copied());
-    contact_ids.insert(from_id);
-    if mime_parser.was_encrypted() {
-        contact_ids.remove(&ContactId::SELF);
-    }
-    let trans_fn = |t: &mut rusqlite::Transaction| {
-        t.pragma_update(None, "query_only", "0")?;
-        t.execute(
-            "CREATE TEMP TABLE temp.contacts (
-                id INTEGER PRIMARY KEY
-            ) STRICT",
-            (),
-        )
-        .context("CREATE TEMP TABLE temp.contacts")?;
-        let mut stmt = t.prepare("INSERT INTO temp.contacts(id) VALUES (?)")?;
-        for &id in &contact_ids {
-            stmt.execute((id,)).context("INSERT INTO temp.contacts")?;
-        }
-        let val = t
-            .query_row(
-                "SELECT c.id, c.blocked
-                FROM chats c INNER JOIN msgs m ON c.id=m.chat_id
-                WHERE m.hidden=0 AND c.grpid='' AND c.name=?
-                AND (SELECT COUNT(*) FROM chats_contacts
-                     WHERE chat_id=c.id
-                     AND add_timestamp >= remove_timestamp)=?
-                AND (SELECT COUNT(*) FROM chats_contacts
-                     WHERE chat_id=c.id
-                     AND contact_id NOT IN (SELECT id FROM temp.contacts)
-                     AND add_timestamp >= remove_timestamp)=0
-                ORDER BY m.timestamp DESC",
-                (&grpname, contact_ids.len()),
-                |row| {
-                    let id: ChatId = row.get(0)?;
-                    let blocked: Blocked = row.get(1)?;
-                    Ok((id, blocked))
-                },
-            )
-            .optional()
-            .context("Select chat with matching name and members")?;
-        t.execute("DROP TABLE temp.contacts", ())
-            .context("DROP TABLE temp.contacts")?;
-        Ok(val)
-    };
-    let query_only = true;
-    if let Some((chat_id, blocked)) = context.sql.transaction_ext(query_only, trans_fn).await? {
-        info!(
-            context,
-            "Assigning message to ad-hoc group {chat_id} with matching name and members."
-        );
-        return Ok(Some((chat_id, blocked, false)));
-    }
-    if !allow_creation {
-        return Ok(None);
-    }
-    Ok(create_adhoc_group(
-        context,
-        mime_parser,
-        create_blocked,
-        from_id,
-        &to_ids,
-        &grpname,
-    )
-    .await
-    .context("Could not create ad hoc group")?
-    .map(|(chat_id, blocked)| (chat_id, blocked, true)))
-}
-
-/// If this method returns true, the message shall be assigned to the single chat with the sender.
-/// If it returns false, it shall be assigned to the parent chat.
-async fn is_probably_private_reply(
-    context: &Context,
-    mime_parser: &MimeMessage,
-    parent_chat_id: ChatId,
-) -> Result<bool> {
-    // Message cannot be a private reply if it has an explicit Chat-Group-ID header.
-    if mime_parser.get_chat_group_id().is_some() {
-        return Ok(false);
-    }
-
-    // Usually we don't want to show private replies in the parent chat, but in the
-    // single chat with the sender.
-    //
-    // There is one exception: Classical MUA replies to two-member groups
-    // should be assigned to the group chat. We restrict this exception to classical emails, as chat-group-messages
-    // contain a Chat-Group-Id header and can be sorted into the correct chat this way.
-
-    if mime_parser.recipients.len() != 1 {
-        return Ok(false);
-    }
-
-    if !mime_parser.has_chat_version() {
-        let chat_contacts = chat::get_chat_contacts(context, parent_chat_id).await?;
-        if chat_contacts.len() == 2 && chat_contacts.contains(&ContactId::SELF) {
-            return Ok(false);
-        }
-    }
-
-    Ok(true)
-}
-
 /// This function tries to extract the group-id from the message and create a new group
-/// chat with this ID. If there is no group-id and there are more
-/// than two members, a new ad hoc group is created.
+/// chat with this ID.
 ///
 /// On success the function returns the created (chat_id, chat_blocked) tuple.
 async fn create_group(
@@ -3580,7 +3082,6 @@ fn mailinglist_header_listid(list_id_header: &str) -> Result<String> {
 async fn create_or_lookup_mailinglist_or_broadcast(
     context: &Context,
     allow_creation: bool,
-    create_blocked: Blocked,
     list_id_header: &str,
     from_id: ContactId,
     mime_parser: &MimeMessage,
@@ -3591,19 +3092,9 @@ async fn create_or_lookup_mailinglist_or_broadcast(
         return Ok(Some((chat_id, blocked, false)));
     }
 
-    let chattype = if mime_parser.was_encrypted() {
-        Chattype::InBroadcast
-    } else {
-        Chattype::Mailinglist
-    };
-
-    let name = if chattype == Chattype::InBroadcast {
-        mime_parser
-            .get_header(HeaderDef::ChatGroupName)
-            .unwrap_or("Broadcast Channel")
-    } else {
-        &compute_mailinglist_name(list_id_header, &listid, mime_parser)
-    };
+    let name = mime_parser
+        .get_header(HeaderDef::ChatGroupName)
+        .unwrap_or("Broadcast Channel");
 
     if allow_creation {
         // Broadcast channel / mailinglist does not exist but should be created
@@ -3615,38 +3106,27 @@ async fn create_or_lookup_mailinglist_or_broadcast(
 
         let chat_id = ChatId::create_multiuser_record(
             context,
-            chattype,
+            Chattype::InBroadcast,
             &listid,
             name,
-            if chattype == Chattype::InBroadcast {
-                // If we joined the broadcast, we have scanned a QR code.
-                // Even if a single chat does not exist or is in a contact request,
-                // create the channel as unblocked.
-                Blocked::Not
-            } else {
-                create_blocked
-            },
+            // If we joined the broadcast, we have scanned a QR code.
+            // Even if a single chat does not exist or is in a contact request,
+            // create the channel as unblocked.
+            Blocked::Not,
             param,
             mime_parser.timestamp_sent,
         )
         .await
         .with_context(|| format!("failed to create mailinglist '{name}' for grpid={listid}",))?;
 
-        if chattype == Chattype::InBroadcast {
-            chat::add_to_chat_contacts_table(
-                context,
-                mime_parser.timestamp_sent,
-                chat_id,
-                &[from_id],
-            )
+        chat::add_to_chat_contacts_table(context, mime_parser.timestamp_sent, chat_id, &[from_id])
             .await?;
-        }
 
         context.emit_event(EventType::ChatModified(chat_id));
         chatlist_events::emit_chatlist_changed(context);
         chatlist_events::emit_chatlist_item_changed(context, chat_id);
 
-        Ok(Some((chat_id, create_blocked, true)))
+        Ok(Some((chat_id, Blocked::Not, true)))
     } else {
         info!(context, "Creating list forbidden by caller.");
         Ok(None)
@@ -3717,78 +3197,6 @@ fn compute_mailinglist_name(
     }
 
     sanitize_single_line(&name)
-}
-
-/// Set ListId param on the contact and ListPost param the chat.
-/// Only called for incoming messages since outgoing messages never have a
-/// List-Post header, anyway.
-async fn apply_mailinglist_changes(
-    context: &Context,
-    mime_parser: &MimeMessage,
-    chat_id: ChatId,
-) -> Result<()> {
-    let Some(mailinglist_header) = mime_parser.get_mailinglist_header() else {
-        return Ok(());
-    };
-
-    let mut chat = Chat::load_from_db(context, chat_id).await?;
-    if chat.typ != Chattype::Mailinglist {
-        return Ok(());
-    }
-    let listid = &chat.grpid;
-
-    let new_name = compute_mailinglist_name(mailinglist_header, listid, mime_parser);
-    if chat.name != new_name
-        && chat_id
-            .update_timestamp(
-                context,
-                Param::GroupNameTimestamp,
-                mime_parser.timestamp_sent,
-            )
-            .await?
-    {
-        info!(context, "Updating listname for chat {chat_id}.");
-        context
-            .sql
-            .execute(
-                "UPDATE chats SET name=?, name_normalized=? WHERE id=?",
-                (&new_name, normalize_text(&new_name), chat_id),
-            )
-            .await?;
-        context.emit_event(EventType::ChatModified(chat_id));
-    }
-
-    let Some(list_post) = &mime_parser.list_post else {
-        return Ok(());
-    };
-
-    let list_post = match ContactAddress::new(list_post) {
-        Ok(list_post) => list_post,
-        Err(err) => {
-            warn!(context, "Invalid List-Post: {:#}.", err);
-            return Ok(());
-        }
-    };
-    let (contact_id, _) = Contact::add_or_lookup(context, "", &list_post, Origin::Hidden).await?;
-    let mut contact = Contact::get_by_id(context, contact_id).await?;
-    if contact.param.get(Param::ListId) != Some(listid) {
-        contact.param.set(Param::ListId, listid);
-        contact.update_param(context).await?;
-    }
-
-    if let Some(old_list_post) = chat.param.get(Param::ListPost) {
-        if list_post.as_ref() != old_list_post {
-            // Apparently the mailing list is using a different List-Post header in each message.
-            // Make the mailing list read-only because we wouldn't know which message the user wants to reply to.
-            chat.param.remove(Param::ListPost);
-            chat.update_param(context).await?;
-        }
-    } else {
-        chat.param.set(Param::ListPost, list_post);
-        chat.update_param(context).await?;
-    }
-
-    Ok(())
 }
 
 async fn apply_out_broadcast_changes(
@@ -3976,71 +3384,6 @@ async fn apply_in_broadcast_changes(
         silent: false,
         extra_msgs: vec![],
     })
-}
-
-/// Creates ad-hoc group and returns chat ID on success.
-async fn create_adhoc_group(
-    context: &Context,
-    mime_parser: &MimeMessage,
-    create_blocked: Blocked,
-    from_id: ContactId,
-    to_ids: &[ContactId],
-    grpname: &str,
-) -> Result<Option<(ChatId, Blocked)>> {
-    let mut member_ids: Vec<ContactId> = to_ids
-        .iter()
-        .copied()
-        .filter(|&id| id != ContactId::SELF)
-        .collect();
-    if from_id != ContactId::SELF && !member_ids.contains(&from_id) {
-        member_ids.push(from_id);
-    }
-    if !mime_parser.was_encrypted() {
-        member_ids.push(ContactId::SELF);
-    }
-
-    if mime_parser.is_mailinglist_message() {
-        return Ok(None);
-    }
-    if mime_parser
-        .get_header(HeaderDef::ChatGroupMemberRemoved)
-        .is_some()
-    {
-        info!(
-            context,
-            "Message removes member from unknown ad-hoc group (TRASH)."
-        );
-        return Ok(Some((ChatId::TRASH, Blocked::Not)));
-    }
-
-    let new_chat_id: ChatId = ChatId::create_multiuser_record(
-        context,
-        Chattype::Group,
-        "", // Ad hoc groups have no ID.
-        grpname,
-        create_blocked,
-        None,
-        mime_parser.timestamp_sent,
-    )
-    .await?;
-
-    info!(
-        context,
-        "Created ad-hoc group id={new_chat_id}, name={grpname:?}."
-    );
-    chat::add_to_chat_contacts_table(
-        context,
-        mime_parser.timestamp_sent,
-        new_chat_id,
-        &member_ids,
-    )
-    .await?;
-
-    context.emit_event(EventType::ChatModified(new_chat_id));
-    chatlist_events::emit_chatlist_changed(context);
-    chatlist_events::emit_chatlist_item_changed(context, new_chat_id);
-
-    Ok(Some((new_chat_id, create_blocked)))
 }
 
 /// Returns the last message referenced from `References` header if it is in the database.
@@ -4248,15 +3591,10 @@ async fn lookup_key_contact_by_fingerprint(
     context: &Context,
     fingerprint: &str,
 ) -> Result<Option<ContactId>> {
-    logged_debug_assert!(
-        context,
+    ensure!(
         !fingerprint.is_empty(),
         "lookup_key_contact_by_fingerprint: fingerprint is empty."
     );
-    if fingerprint.is_empty() {
-        // Avoid accidentally looking up a non-key-contact.
-        return Ok(None);
-    }
     if let Some(contact_id) = context
         .sql
         .query_row_optional(

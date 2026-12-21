@@ -429,7 +429,7 @@ async fn test_delete_expired_imap_messages() -> Result<()> {
     //  "expired_*@localhost"   - has pre-msg, expired ephemeral message, not downloaded yet
     //  "no_expire_*@localhost" - has pre-msg, non-ephemeral, not downloaded yet
     //  "future_*@localhost"    - has pre-msg, not expired yet, not downloaded yet
-    //  "done_*@localhost"      - Fully downloaded -> post- message can be deleted
+    //  "done_*@localhost"      - has pre-msg, non-ephemeral, fully downloaded
     //
     // The tuple is (rfc724_mid, ephemeral_timestamp, download_state, pre_rfc724_mid, is_encrypted)
     let msgs: [(&str, i64, DownloadState, &str, bool); 8] = [
@@ -520,23 +520,11 @@ async fn test_delete_expired_imap_messages() -> Result<()> {
             .await?;
     }
 
-    for (force_encryption, other_transport, bcc_self) in [
-        (false, false, false),
-        (false, false, true),
-        (false, true, false),
-        (false, true, true),
-        (true, false, false),
-        (true, false, true),
-        (true, true, false),
-        (true, true, true),
-    ] {
-        println!(
-            "Testing combination force_encryption={force_encryption}, other_transport={other_transport}, bcc_self={bcc_self}"
-        );
+    for (other_transport, bcc_self) in [(false, false), (false, true), (true, false), (true, true)]
+    {
+        println!("Testing combination other_transport={other_transport}, bcc_self={bcc_self}");
 
         t.set_config_bool(Config::BccSelf, bcc_self).await?;
-        t.set_config_bool(Config::ForceEncryption, force_encryption)
-            .await?;
 
         delete_expired_imap_messages(
             &t,
@@ -556,28 +544,18 @@ async fn test_delete_expired_imap_messages() -> Result<()> {
             continue;
         }
 
-        assert_eq!(is_deleted(&t, "expired@localhost").await?, true);
-        assert_eq!(is_deleted(&t, "no_expire@localhost").await?, !bcc_self);
-        assert_eq!(
-            is_deleted(&t, "no_expire_unencrypted@localhost").await?,
-            force_encryption && !bcc_self
-        );
-        assert_eq!(is_deleted(&t, "future@localhost").await?, !bcc_self);
-        assert_eq!(is_deleted(&t, "expired_post@localhost").await?, true);
-        assert_eq!(is_deleted(&t, "expired_pre@localhost").await?, true);
-        assert_eq!(is_deleted(&t, "no_expire_post@localhost").await?, false);
-        assert_eq!(is_deleted(&t, "no_expire_pre@localhost").await?, !bcc_self);
-        assert_eq!(is_deleted(&t, "future_post@localhost").await?, false);
-        assert_eq!(is_deleted(&t, "future_pre@localhost").await?, !bcc_self);
-        assert_eq!(is_deleted(&t, "done_pre@localhost").await?, !bcc_self);
-        assert_eq!(is_deleted(&t, "done_post@localhost").await?, !bcc_self);
+        // Only expired messages are deleted. Whether downloaded messages are deleted is decided
+        // when they are downloaded.
+        for rfc724_mid in &rfc724_mids {
+            let expired = rfc724_mid.starts_with("expired");
+            assert_eq!(is_deleted(&t, rfc724_mid).await?, expired, "{rfc724_mid}");
+        }
 
         reset_targets(&t).await;
     }
 
-    // With BccSelf=true, non-expired messages are kept even if `force_encryption` is true
+    // With BccSelf=true, non-expired messages are kept
     t.set_config_bool(Config::BccSelf, true).await?;
-    t.set_config_bool(Config::ForceEncryption, true).await?;
     delete_expired_imap_messages(&t, transport_id).await?;
     assert_eq!(is_deleted(&t, "expired@localhost").await?, true);
     assert_eq!(is_deleted(&t, "no_expire@localhost").await?, false);
@@ -593,9 +571,7 @@ async fn test_expiration_queries_do_not_scan_msgs() -> Result<()> {
     let mut scans = Vec::new();
     for (name, query) in [
         ("NEXT_EPHEMERAL_TIMESTAMP", NEXT_EPHEMERAL_TIMESTAMP),
-        ("MARK_DOWNLOADED_FOR_DELETION", MARK_DOWNLOADED_FOR_DELETION),
         ("MARK_EXPIRED_FOR_DELETION", MARK_EXPIRED_FOR_DELETION),
-        ("MARK_ENCRYPTED_FOR_DELETION", MARK_ENCRYPTED_FOR_DELETION),
     ] {
         for step in t.query_plan(query).await? {
             // These statements run after every IMAP fetch or sent message. `SCAN msgs` reads

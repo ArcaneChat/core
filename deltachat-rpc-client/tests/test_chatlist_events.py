@@ -84,13 +84,19 @@ def test_delivery_status(acf: RPCAccountFactory) -> None:
 
 def test_delivery_status_failed(acf: RPCAccountFactory) -> None:
     """
-    Test change status on chatlistitem when status changes failed
+    Test change status on chatlistitem after SMTP-send fails
     """
-    (alice,) = acf.get_online_accounts(1)
-    alice.set_config("force_encryption", "0")
+    addr, password = acf.get_credentials()
+    other_login, _ = acf.get_credentials()
+    alice = acf.get_unconfigured_account()
 
-    invalid_contact = alice.create_contact("example@example.com", "invalid address")
-    invalid_chat = alice.get_chat_by_id(alice._rpc.create_chat_by_contact_id(alice.id, invalid_contact.id))
+    # We want to get the chatmail realy to return an error on SMTP-send.
+    # To achieve this, we set `smtpUser` to an address that is different than `addr`.
+    alice.add_or_update_transport({"addr": addr, "password": password, "smtpUser": other_login})
+
+    alice.bring_online()
+    bob = acf.new_configured_account()
+    invalid_chat = alice.create_chat(bob)
 
     alice.clear_all_events()
 
@@ -121,13 +127,14 @@ def test_download_on_demand(acf: RPCAccountFactory, rpcdata) -> None:
     alice_chat_bob = alice_contact_bob.create_chat()
     alice_chat_bob.send_text("hi")
 
-    alice.set_config("download_limit", "1")
+    # Min. UI setting as of v2.35
+    alice.set_config("download_limit", "163840")
 
     msg = bob.wait_for_incoming_msg()
     chat_id = msg.get_snapshot().chat_id
     msg.get_snapshot().chat.accept()
     bob.get_chat_by_id(chat_id).send_message(
-        "Hello World, this message is bigger than 5 bytes",
+        "Hello World, this message is bigger than 163840 bytes",
         file=rpcdata.get_path("image/screenshot.jpg"),
     )
 

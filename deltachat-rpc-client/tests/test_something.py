@@ -191,7 +191,6 @@ def test_account(acf) -> None:
     # get_contact_by_addr() can lookup a key contact by address:
     bob_contact = alice.get_contact_by_addr(bob_addr).get_snapshot()
     assert bob_contact.display_name == "Bob"
-    assert bob_contact.is_key_contact
     assert alice.get_contacts()
     assert alice.get_contacts(snapshot=True)
     assert alice.self_contact
@@ -707,29 +706,6 @@ def test_import_export_online_all(acf, tmp_path, rpcdata, log) -> None:
     assert len(list(backupdir.glob("*.tar"))) == 2
 
 
-def test_import_export_keys(acf, tmp_path) -> None:
-    alice, bob = acf.get_online_accounts(2)
-
-    alice_chat_bob = alice.create_chat(bob)
-    alice_chat_bob.send_text("Hello Bob!")
-
-    snapshot = bob.wait_for_incoming_msg().get_snapshot()
-    assert snapshot.text == "Hello Bob!"
-
-    # Alice resetups account, but keeps the key.
-    alice_keys_path = tmp_path / "alice_keys"
-    alice_keys_path.mkdir()
-    alice.export_self_keys(alice_keys_path)
-    alice = acf.resetup_account(alice)
-    alice.import_self_keys(alice_keys_path)
-
-    snapshot.chat.accept()
-    snapshot.chat.send_text("Hello Alice!")
-    snapshot = alice.wait_for_incoming_msg().get_snapshot()
-    assert snapshot.text == "Hello Alice!"
-    assert snapshot.show_padlock
-
-
 def test_openrpc_command_line() -> None:
     """Test that "deltachat-rpc-server --openrpc" command returns an OpenRPC specification."""
     out = subprocess.run(["deltachat-rpc-server", "--openrpc"], capture_output=True, check=True).stdout
@@ -778,8 +754,7 @@ def test_mdn_doesnt_break_autocrypt(acf) -> None:
     bob_chat_alice.accept()
     bob_chat_alice.send_text("Hello Alice!")
     message = alice.wait_for_incoming_msg()
-    snapshot = message.get_snapshot()
-    assert snapshot.show_padlock
+    assert message.get_snapshot().text == "Hello Alice!"
 
     # Alice reads Bob's message.
     message.mark_seen()
@@ -788,7 +763,7 @@ def test_mdn_doesnt_break_autocrypt(acf) -> None:
     # Bob sends a message to Alice, it should also be encrypted.
     bob_chat_alice.send_text("Hi Alice!")
     snapshot = alice.wait_for_incoming_msg().get_snapshot()
-    assert snapshot.show_padlock
+    assert snapshot.text == "Hi Alice!"
 
 
 @pytest.mark.parametrize("n_accounts", [3, 2])
@@ -891,8 +866,6 @@ def test_delete_available_msg(acf, tmp_path, direct_imap, delete_chat):
     else:
         alice.delete_messages([msg_alice])
     for acc in [bob, alice]:
-        if not delete_chat:
-            acc.wait_for_event(EventType.MSG_DELETED)
         acc_direct_imap = direct_imap(acc)
         # Messages may be deleted separately
         while True:
@@ -903,6 +876,18 @@ def test_delete_available_msg(acf, tmp_path, direct_imap, delete_chat):
                     break
             if len(acc_direct_imap.get_all_messages()) == 0:
                 break
+
+
+def test_delete_chat_while_idle(acf):
+    alice, bob = acf.get_online_accounts(2)
+    bob.set_config("sync_msgs", "0")
+    bob.set_config("bcc_self", "1")
+    alice.create_chat(bob).send_text("hello")
+    chat_bob = bob.wait_for_incoming_msg().get_snapshot().chat
+    alice.stop_io()
+    bob.wait_for_event(EventType.IMAP_INBOX_IDLE)
+    chat_bob.delete()
+    bob.wait_for_event(EventType.IMAP_MESSAGE_DELETED)
 
 
 def test_delete_fully_downloaded_msg(acf, tmp_path, direct_imap):
@@ -1025,7 +1010,7 @@ def test_no_markseen_in_team_profile(team_profile, acf):
     # Send a message and wait until it arrives
     # in order to wait until Bob2 gets the markseen message.
     # This also tests that outgoing messages
-    # don't mark preceeding messages as seen in team profiles.
+    # don't mark preceding messages as seen in team profiles.
     bob_chat_alice.send_text("Outgoing message")
     while True:
         outgoing = bob2.wait_for_msg(EventType.MSGS_CHANGED)
@@ -1064,9 +1049,10 @@ def test_read_receipt(acf):
 
 def test_get_http_response(acf):
     alice = acf.new_configured_account()
-    http_response = alice._rpc.get_http_response(alice.id, "https://example.org")
+    domain = os.environ["CHATMAIL_DOMAIN"]
+    http_response = alice._rpc.get_http_response(alice.id, f"https://{domain}/")
     assert http_response["mimetype"] == "text/html"
-    assert b"<title>Example Domain</title>" in base64.b64decode((http_response["blob"] + "==").encode())
+    assert f"<title>{domain} home</title>".encode() in base64.b64decode((http_response["blob"] + "==").encode())
 
 
 def test_configured_imap_certificate_checks(acf):

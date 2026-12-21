@@ -1,3 +1,4 @@
+use pretty_assertions::assert_eq;
 use std::sync::LazyLock;
 use tokio::sync::OnceCell;
 
@@ -17,7 +18,7 @@ use pgp::packet::PublicKeyEncryptedSessionKey;
 
 async fn decrypt_bytes(
     bytes: Vec<u8>,
-    private_keys_for_decryption: &[SignedSecretKey],
+    secret_key: &SignedSecretKey,
     auth_tokens_for_decryption: &[String],
 ) -> Result<pgp::composed::Message<'static>> {
     let t = &TestContext::new().await;
@@ -28,10 +29,8 @@ async fn decrypt_bytes(
     for secret in auth_tokens_for_decryption {
         token::save(t, token::Namespace::Auth, None, secret, 0).await?;
     }
-    let [secret_key] = private_keys_for_decryption else {
-        panic!("Only one private key is allowed anymore");
-    };
-    store_self_keypair(t, secret_key).await?;
+    let new_secret_key = store_self_keypair(t, secret_key.clone()).await?;
+    assert_eq!(new_secret_key, *secret_key);
 
     let mime_message = wrap_encrypted_part(bytes.try_into().unwrap());
     let rendered = part_to_bytes(mime_message);
@@ -42,14 +41,14 @@ async fn decrypt_bytes(
 
 async fn pk_decrypt_and_validate<'a>(
     ctext: &'a [u8],
-    private_keys_for_decryption: &'a [SignedSecretKey],
+    private_key_for_decryption: &'a SignedSecretKey,
     public_keys_for_validation: &[SignedPublicKey],
 ) -> Result<(
     pgp::composed::Message<'static>,
     HashMap<Fingerprint, Vec<Fingerprint>>,
     Vec<u8>,
 )> {
-    let mut msg = decrypt_bytes(ctext.to_vec(), private_keys_for_decryption, &[]).await?;
+    let mut msg = decrypt_bytes(ctext.to_vec(), private_key_for_decryption, &[]).await?;
     let content = msg.as_data_vec()?;
     let ret_signature_fingerprints = valid_signature_fingerprints(&msg, public_keys_for_validation);
 
@@ -101,6 +100,7 @@ async fn ctext_signed() -> &'static String {
             let compress = true;
 
             pk_encrypt(
+                pgp_time(),
                 CLEARTEXT.to_vec(),
                 keyring,
                 Some(&KEYS.alice_secret),
@@ -129,6 +129,7 @@ async fn test_encrypt_unsigned() {
     let keyring = vec![KEYS.alice_public.clone(), KEYS.bob_public.clone()];
     let compress = true;
     let ctext = pk_encrypt(
+        pgp_time(),
         CLEARTEXT.to_vec(),
         keyring,
         None,
@@ -137,10 +138,9 @@ async fn test_encrypt_unsigned() {
     )
     .unwrap();
 
-    let decrypt_keyring = vec![KEYS.bob_secret.clone()];
     let sig_check_keyring = vec![KEYS.alice_public.clone()];
     let (msg, valid_signatures, content) =
-        pk_decrypt_and_validate(ctext.as_bytes(), &decrypt_keyring, &sig_check_keyring)
+        pk_decrypt_and_validate(ctext.as_bytes(), &KEYS.bob_secret, &sig_check_keyring)
             .await
             .unwrap();
     assert_eq!(content, CLEARTEXT);
@@ -151,11 +151,10 @@ async fn test_encrypt_unsigned() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_decrypt_signed() {
     // Check decrypting as Alice
-    let decrypt_keyring = vec![KEYS.alice_secret.clone()];
     let sig_check_keyring = vec![KEYS.alice_public.clone()];
     let (_msg, valid_signatures, content) = pk_decrypt_and_validate(
         ctext_signed().await.as_bytes(),
-        &decrypt_keyring,
+        &KEYS.alice_secret,
         &sig_check_keyring,
     )
     .await
@@ -167,11 +166,10 @@ async fn test_decrypt_signed() {
     }
 
     // Check decrypting as Bob
-    let decrypt_keyring = vec![KEYS.bob_secret.clone()];
     let sig_check_keyring = vec![KEYS.alice_public.clone()];
     let (_msg, valid_signatures, content) = pk_decrypt_and_validate(
         ctext_signed().await.as_bytes(),
-        &decrypt_keyring,
+        &KEYS.bob_secret,
         &sig_check_keyring,
     )
     .await
@@ -185,9 +183,8 @@ async fn test_decrypt_signed() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_decrypt_no_sig_check() {
-    let keyring = vec![KEYS.alice_secret.clone()];
     let (_msg, valid_signatures, content) =
-        pk_decrypt_and_validate(ctext_signed().await.as_bytes(), &keyring, &[])
+        pk_decrypt_and_validate(ctext_signed().await.as_bytes(), &KEYS.alice_secret, &[])
             .await
             .unwrap();
     assert_eq!(content, CLEARTEXT);
@@ -197,11 +194,10 @@ async fn test_decrypt_no_sig_check() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_decrypt_signed_no_key() {
     // The validation does not have the public key of the signer.
-    let decrypt_keyring = vec![KEYS.bob_secret.clone()];
     let sig_check_keyring = vec![KEYS.bob_public.clone()];
     let (_msg, valid_signatures, content) = pk_decrypt_and_validate(
         ctext_signed().await.as_bytes(),
-        &decrypt_keyring,
+        &KEYS.bob_secret,
         &sig_check_keyring,
     )
     .await
@@ -212,10 +208,9 @@ async fn test_decrypt_signed_no_key() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_decrypt_unsigned() {
-    let decrypt_keyring = vec![KEYS.bob_secret.clone()];
     let ctext_unsigned = include_bytes!("../../test-data/message/ctext_unsigned.asc");
     let (_msg, valid_signatures, content) =
-        pk_decrypt_and_validate(ctext_unsigned, &decrypt_keyring, &[])
+        pk_decrypt_and_validate(ctext_unsigned, &KEYS.bob_secret, &[])
             .await
             .unwrap();
     assert_eq!(content, CLEARTEXT);
@@ -284,11 +279,11 @@ async fn test_dont_decrypt_expensive_message_ext(
         msg.encrypt_with_password(&mut rng, s2k, &shared_secret_pw)?;
     }
 
-    let ctext = msg.to_armored_string(&mut rng, Default::default())?;
+    let ctext = msg.to_armored_string(&mut rng, message_armor_options())?;
 
     // Trying to decrypt it should fail with a helpful error message:
 
-    let bob_private_keyring = crate::key::load_self_secret_keyring(bob).await?;
+    let bob_private_keyring = crate::key::load_self_secret_key(bob).await?;
     let res = decrypt_bytes(
         ctext.into(),
         &bob_private_keyring,
@@ -317,6 +312,7 @@ async fn test_decryption_error_msg() -> Result<()> {
     // Encrypt a message, but only to self, not to Bob:
     let compress = true;
     let ctext = pk_encrypt(
+        pgp_time(),
         plain,
         vec![pk_for_encryption],
         Some(&KEYS.alice_secret),
@@ -325,8 +321,8 @@ async fn test_decryption_error_msg() -> Result<()> {
     )?;
 
     // Trying to decrypt it should fail with an OK error message:
-    let bob_private_keyring = crate::key::load_self_secret_keyring(bob).await?;
-    let error = decrypt_bytes(ctext.into(), &bob_private_keyring, &[])
+    let bob_private_key = crate::key::load_self_secret_key(bob).await?;
+    let error = decrypt_bytes(ctext.into(), &bob_private_key, &[])
         .await
         .unwrap_err();
 
@@ -390,7 +386,7 @@ fn test_merge_openpgp_certificates() {
 #[test]
 fn test_merge_openpgp_certificates_tiebreak() -> Result<()> {
     let secret_key = alice_keypair();
-    let timestamp = pgp::types::Timestamp::now();
+    let timestamp = pgp_time();
 
     let addr = "alice@example.net";
     let relays1 = "alice@example.net,alice@example.org";
@@ -513,8 +509,8 @@ FFoiBQJG99w8AhsMAAoJECcqAms0FFoirSMA/0gVP98sPFga+UhQ3uJxJw5bO2Rs
     ";
 
     let alice_tpk = SignedPublicKey::from_asc(alice_tpk_asc).unwrap();
-    let now = pgp::types::Timestamp::now();
-    let encryption_subkey = select_pk_for_encryption(now.as_secs(), &alice_tpk).unwrap();
+    let now = pgp_time();
+    let encryption_subkey = select_pk_for_encryption(now, &alice_tpk).unwrap();
     assert_eq!(
         encryption_subkey.fingerprint().to_string().as_str(),
         expected_fallback_fingerprint
@@ -522,7 +518,8 @@ FFoiBQJG99w8AhsMAAoJECcqAms0FFoirSMA/0gVP98sPFga+UhQ3uJxJw5bO2Rs
 
     // If we pass 1199149200 as the `now` argument, which was in the beginning of 2008,
     // then the expiring subkey is not yet expired and should be used.
-    let encryption_subkey = select_pk_for_encryption(1199149200, &alice_tpk).unwrap();
+    let encryption_subkey =
+        select_pk_for_encryption(PgpTimestamp::from_secs(1199149200), &alice_tpk).unwrap();
     assert_eq!(
         encryption_subkey.fingerprint().to_string().as_str(),
         expected_expiring_fingerprint
@@ -533,7 +530,7 @@ FFoiBQJG99w8AhsMAAoJECcqAms0FFoirSMA/0gVP98sPFga+UhQ3uJxJw5bO2Rs
 #[test]
 fn test_select_only_expired_subkey() {
     let alice_tpk_asc = "
-    -----BEGIN PGP PUBLIC KEY BLOCK-----
+-----BEGIN PGP PUBLIC KEY BLOCK-----
 
 mDMERvfcPBYJKwYBBAHaRw8BAQdAUz6AZXIRE8T04Vh8RReFiP3tEV8UfSs2EiYs
 8b8i4ce0GUFsaWNlIDxhbGljZUBleGFtcGxlLm9yZz6IkAQTFgoAOBYhBNRG3w/A
@@ -549,9 +546,9 @@ SOtE3ODLZN9tC3F7k1N9clme1cHXyUiH3EliBQ==
 ";
 
     let alice_tpk = SignedPublicKey::from_asc(alice_tpk_asc).unwrap();
-    let now = pgp::types::Timestamp::now();
+    let now = pgp_time();
 
-    assert_eq!(select_pk_for_encryption(now.as_secs(), &alice_tpk), None);
+    assert_eq!(select_pk_for_encryption(now, &alice_tpk), None);
 }
 
 /// Tests that the key with the closest expiration date is selected.
@@ -564,7 +561,7 @@ fn test_expiring_subkey_selection() {
     // 4. Subkey 477650C13FA4842BAF2831BC41C2D560BE27B38D created on 2026-06-01 and expiring on 2026-06-15
     // 5. Subkey AB92F4AFD46DDD7D31FB05151BE08A8089F67CA2 created on 2026-06-08 and expiring on 2026-06-22
     let alice_tpk_asc = "
-    -----BEGIN PGP PUBLIC KEY BLOCK-----
+-----BEGIN PGP PUBLIC KEY BLOCK-----
 
 mDMEZ3SFgBYJKwYBBAHaRw8BAQdAOrjYsxkYNvVtjbZwvglXk94Rd8S3F0YlIgcQ
 SSp45ni0GUFsaWNlIDxhbGljZUBleGFtcGxlLm9yZz6IkAQTFgoAOBYhBGV3iWZU
@@ -602,7 +599,7 @@ JGp8Ag==
                 .timestamp(),
         )
         .unwrap();
-        let subkey = select_pk_for_encryption(ts, &alice_tpk).unwrap();
+        let subkey = select_pk_for_encryption(PgpTimestamp::from_secs(ts), &alice_tpk).unwrap();
         assert_eq!(
             subkey.fingerprint().to_string().as_str(),
             "477650c13fa4842baf2831bc41c2d560be27b38d",
@@ -618,7 +615,7 @@ JGp8Ag==
                 .timestamp(),
         )
         .unwrap();
-        let subkey = select_pk_for_encryption(ts, &alice_tpk).unwrap();
+        let subkey = select_pk_for_encryption(PgpTimestamp::from_secs(ts), &alice_tpk).unwrap();
         assert_eq!(
             subkey.fingerprint().to_string().as_str(),
             "ab92f4afd46ddd7d31fb05151be08a8089f67ca2",
@@ -633,7 +630,7 @@ JGp8Ag==
                 .timestamp(),
         )
         .unwrap();
-        let subkey = select_pk_for_encryption(ts, &alice_tpk).unwrap();
+        let subkey = select_pk_for_encryption(PgpTimestamp::from_secs(ts), &alice_tpk).unwrap();
         assert_eq!(
             subkey.fingerprint().to_string().as_str(),
             "10493ef4dba7ee4d55c826a7634684d9bfeeb890",
@@ -648,10 +645,51 @@ JGp8Ag==
                 .timestamp(),
         )
         .unwrap();
-        let subkey = select_pk_for_encryption(ts, &alice_tpk).unwrap();
+        let subkey = select_pk_for_encryption(PgpTimestamp::from_secs(ts), &alice_tpk).unwrap();
         assert_eq!(
             subkey.fingerprint().to_string().as_str(),
             "ce5fc3fd479e41f08069dce6f6cad4adb9af47f1",
         );
     }
+}
+
+/// Tests that subkey created in the future may be used if it does not expire.
+///
+/// We don't want to fail sending encrypted message if the clock of the contact is in the future.
+/// For example, if two users have just set up the app and created new keys,
+/// we don't want them to fail to exchange messages even if their clocks are out of sync by one hour.
+#[test]
+fn test_nonexpiring_subkey_from_the_future() {
+    // ed25519 + cv25519 key generated with GnuPG 2.4.9 and `--faked-system-time 20270101T120000`
+    let alice_tpk_asc = "
+-----BEGIN PGP PUBLIC KEY BLOCK-----
+
+mDMEazeVQBYJKwYBBAHaRw8BAQdAFgshTl9dUZx3AKSNDMFDtE+EArdk/Rhr0l8k
+Hcibgvm0GUFsaWNlIDxhbGljZUBleGFtcGxlLm9yZz6IkAQTFgoAOBYhBA4miAF9
+5pv0aQW3dfA1wIgbXYsnBQJrN5VAAhsDBQsJCAcCBhUKCQgLAgQWAgMBAh4BAheA
+AAoJEPA1wIgbXYsnwhwA/i8ofXw7hEiOL8q0/GyiR9mMKJJE5E5EPTIZ9XJpLiyS
+AQC5ug4Gz1tKMV3ixOifpT+4K9DU5v1iy3SH3PfuoZOvALg4BGs3lUASCisGAQQB
+l1UBBQEBB0CS2y1lG4QuAEiMncGCHq6WaFHzpsrXkYH9IQr+gZ9QLQMBCAeIeAQY
+FgoAIBYhBA4miAF95pv0aQW3dfA1wIgbXYsnBQJrN5VAAhsMAAoJEPA1wIgbXYsn
+EvsBAOP817NDs+lN2yF23rVr1EjqzJDThNUB8naohyBddDgAAP90nPBsnQLvNTJd
+nnJ3cN+K9+76FlmkihJWBxiWJpsGAQ==
+=d1Jy
+-----END PGP PUBLIC KEY BLOCK-----
+";
+    let alice_tpk = SignedPublicKey::from_asc(alice_tpk_asc).unwrap();
+
+    // When selecting the key in 2026, we still want to use non-expiring subkey
+    // even though its creation date is in the future.
+    let ts = u32::try_from(
+        Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+            .unwrap()
+            .timestamp(),
+    )
+    .unwrap();
+
+    let subkey = select_pk_for_encryption(PgpTimestamp::from_secs(ts), &alice_tpk).unwrap();
+    assert_eq!(
+        subkey.fingerprint().to_string().as_str(),
+        "678d9745da83472300e46908097f0518e3ff10fe",
+    );
 }

@@ -144,14 +144,12 @@ impl Completer for DcHelper {
     }
 }
 
-const IMEX_COMMANDS: [&str; 9] = [
+const IMEX_COMMANDS: [&str; 7] = [
     "has-backup",
     "export-backup",
     "import-backup",
     "send-backup",
     "receive-backup",
-    "export-keys",
-    "import-keys",
     "poke",
     "stop",
 ];
@@ -232,9 +230,8 @@ const CONTACT_COMMANDS: [&str; 9] = [
     "import-vcard",
     "make-vcard",
 ];
-const MISC_COMMANDS: [&str; 13] = [
+const MISC_COMMANDS: [&str; 12] = [
     "getqr",
-    "getqrsvg",
     "getbadqr",
     "checkqr",
     "joinqr",

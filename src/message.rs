@@ -639,7 +639,7 @@ impl Message {
 
     /// Returns additional text which is appended to the message's text field
     /// when it is loaded from the database.
-    /// Currently this is used to add infomation to pre-messages of what the download will be and how large it is
+    /// Currently this is used to add information to pre-messages of what the download will be and how large it is
     fn get_additional_text(
         context: &Context,
         download_state: DownloadState,
@@ -976,9 +976,7 @@ impl Message {
 
         let contact = if self.from_id != ContactId::SELF {
             match chat.typ {
-                Chattype::Group | Chattype::Mailinglist => {
-                    Some(Contact::get_by_id(context, self.from_id).await?)
-                }
+                Chattype::Group => Some(Contact::get_by_id(context, self.from_id).await?),
                 Chattype::Single | Chattype::OutBroadcast | Chattype::InBroadcast => None,
             }
         } else {
@@ -1088,7 +1086,6 @@ impl Message {
             | SystemMessage::ChatE2ee
             | SystemMessage::ChatProtectionEnabled
             | SystemMessage::ChatProtectionDisabled
-            | SystemMessage::InvalidUnencryptedMail
             | SystemMessage::SecurejoinWait
             | SystemMessage::SecurejoinWaitTimeout
             | SystemMessage::MultiDeviceSync
@@ -1141,7 +1138,6 @@ impl Message {
         context: &Context,
         file: &Path,
         name: Option<&str>,
-        filemime: Option<&str>,
     ) -> Result<()> {
         let name = if let Some(name) = name {
             name.to_string()
@@ -1155,7 +1151,7 @@ impl Message {
         self.param.set(Param::File, blob.as_name());
 
         self.param.set(Param::Filename, name);
-        self.param.set_optional(Param::MimeType, filemime);
+        self.param.remove(Param::MimeType);
 
         Ok(())
     }
@@ -1171,12 +1167,11 @@ impl Message {
         context: &Context,
         name: &str,
         data: &[u8],
-        filemime: Option<&str>,
     ) -> Result<()> {
         let blob = BlobObject::create_and_deduplicate_from_bytes(context, data, name)?;
         self.param.set(Param::Filename, name);
         self.param.set(Param::File, blob.as_name());
-        self.param.set_optional(Param::MimeType, filemime);
+        self.param.remove(Param::MimeType);
 
         Ok(())
     }
@@ -1189,7 +1184,7 @@ impl Message {
             self.viewtype,
         );
         let vcard = contact::make_vcard(context, contacts).await?;
-        self.set_file_from_bytes(context, "vcard.vcf", vcard.as_bytes(), None)
+        self.set_file_from_bytes(context, "vcard.vcf", vcard.as_bytes())
     }
 
     /// Updates message state from the vCard attachment.
@@ -1393,14 +1388,14 @@ impl Message {
     ///
     /// A message can have an associated error status if something went wrong when sending or
     /// receiving message itself.  The error status is free-form text and should not be further parsed,
-    /// rather it's presence is meant to indicate *something* went wrong with the message and the
+    /// rather its presence is meant to indicate *something* went wrong with the message and the
     /// text of the error is detailed information on what.
     ///
     /// Some common reasons error can be associated with messages are:
     /// * Lack of valid signature on an e2ee message, usually for received messages.
     /// * Failure to decrypt an e2ee message, usually for received messages.
-    /// * When a message could not be delivered to one or more recipients the non-delivery
-    ///   notification text can be stored in the error status.
+    /// * When a message could not be delivered to one or more recipients the
+    ///   SMTP error text can be stored in the error status.
     pub fn error(&self) -> Option<String> {
         self.error.clone()
     }
@@ -1559,8 +1554,8 @@ pub(crate) fn guess_msgtype_from_path_suffix(path: &Path) -> Option<(Viewtype, &
         // make sure, all target UIs support that type.
         //
         // it is a non-goal to support as many formats as possible in-app.
-        // additional parser come at security and maintainance costs and
-        // should only be added when strictly neccessary,
+        // additional parser come at security and maintenance costs and
+        // should only be added when strictly necessary,
         // eg. when a format comes from the camera app on a significant number of devices.
         // it is okay, when eg. dragging some video from a browser results in a "File"
         // for everyone, sender as well as all receivers.
@@ -1665,6 +1660,23 @@ pub(crate) async fn delete_msg_locally(context: &Context, msg: &Message) -> Resu
 
     if msg.viewtype == Viewtype::Webxdc {
         context.emit_event(EventType::WebxdcInstanceDeleted { msg_id: msg.id });
+
+        // delete webxdc info messages together with their webxdc instance
+        let info_msg_ids = context
+            .sql
+            .query_map_vec(
+                "SELECT id FROM msgs WHERE chat_id=? AND to_id=? AND mime_in_reply_to=?",
+                (msg.chat_id, ContactId::INFO, &msg.rfc724_mid),
+                |row| Ok(row.get::<_, MsgId>(0)?),
+            )
+            .await?;
+        for msg_id in info_msg_ids {
+            msg_id.trash(context, false).await?;
+            context.emit_event(EventType::MsgDeleted {
+                chat_id: msg.chat_id,
+                msg_id,
+            });
+        }
     }
 
     Ok(())
@@ -1722,8 +1734,9 @@ pub async fn delete_msgs_ext(
             "Can delete only own messages for others"
         );
         */
+        let unique_and_created_locally = msg.get_info_type() == SystemMessage::WebxdcInfoMessage;
         ensure!(
-            !delete_for_all || msg.get_showpadlock(),
+            !delete_for_all || msg.get_showpadlock() || unique_and_created_locally,
             "Cannot request deletion of unencrypted message for others"
         );
 
@@ -1739,6 +1752,7 @@ pub async fn delete_msgs_ext(
             if !msg.pre_rfc724_mid.is_empty() {
                 stmt.execute((&msg.pre_rfc724_mid,))?;
             }
+            trans.execute("UPDATE msgs SET deleted=1 WHERE id=?", (msg_id,))?;
             trans.execute("DELETE FROM smtp2 WHERE msg_id=?", (msg_id,))?;
             trans.execute(
                 "DELETE FROM download WHERE rfc724_mid=?",
@@ -1785,8 +1799,10 @@ pub async fn delete_msgs_ext(
     }
 
     for &msg_id in msg_ids {
-        let msg = Message::load_from_db(context, msg_id).await?;
-        delete_msg_locally(context, &msg).await?;
+        // the message may already be deleted together with its webxdc instance
+        if let Some(msg) = Message::load_from_db_optional(context, msg_id).await? {
+            delete_msg_locally(context, &msg).await?;
+        }
     }
     delete_msgs_locally_done(
         context,
@@ -2260,7 +2276,7 @@ pub(crate) fn get_vcard_summary(vcard: &[u8]) -> Option<String> {
     let [c] = &contacts[..] else {
         return None;
     };
-    if !deltachat_contact_tools::may_be_valid_addr(&c.addr) {
+    if !deltachat_contact_tools::may_be_valid_addr(&c.addr) || c.key.is_none() {
         return None;
     }
     Some(c.display_name().to_string())
@@ -2340,9 +2356,9 @@ pub enum Viewtype {
     /// Message is an webxdc instance.
     Webxdc = 80,
 
-    /// Message containing shared contacts represented as a vCard (virtual contact file)
-    /// with email addresses and possibly other fields.
-    /// Use `parse_vcard()` to retrieve them.
+    /// Message containing a shared contact represented as a vCard (virtual contact file)
+    /// with email address, key and possibly other fields.
+    /// Use `parse_vcard()` to retrieve it.
     Vcard = 90,
 }
 

@@ -31,7 +31,7 @@ use deltachat::peer_channels::{
     leave_webxdc_realtime, send_webxdc_realtime_advertisement, send_webxdc_realtime_data,
 };
 use deltachat::qr::{self, Qr};
-use deltachat::qr_code_generator::{create_qr_svg, generate_backup_qr, get_securejoin_qr_svg};
+use deltachat::qr_code_generator::create_qr_svg;
 use deltachat::reaction::{get_msg_reactions, send_reaction};
 use deltachat::securejoin;
 use deltachat::stock_str::StockMessage;
@@ -612,38 +612,6 @@ impl CommandApi {
         Ok(())
     }
 
-    async fn export_self_keys(
-        &self,
-        account_id: u32,
-        path: String,
-        passphrase: Option<String>,
-    ) -> Result<()> {
-        let ctx = self.get_context(account_id).await?;
-        imex::imex(
-            &ctx,
-            imex::ImexMode::ExportSelfKeys,
-            path.as_ref(),
-            passphrase,
-        )
-        .await
-    }
-
-    async fn import_self_keys(
-        &self,
-        account_id: u32,
-        path: String,
-        passphrase: Option<String>,
-    ) -> Result<()> {
-        let ctx = self.get_context(account_id).await?;
-        imex::imex(
-            &ctx,
-            imex::ImexMode::ImportSelfKeys,
-            path.as_ref(),
-            passphrase,
-        )
-        .await
-    }
-
     /// Returns the message IDs of all _fresh_ messages of any chat.
     /// Typically used for implementing notification summaries
     /// or badge counters e.g. on the app icon.
@@ -782,21 +750,6 @@ impl CommandApi {
         Ok(l)
     }
 
-    /// Returns chats similar to the given one.
-    ///
-    /// Experimental API, subject to change without notice.
-    async fn get_similar_chat_ids(&self, account_id: u32, chat_id: u32) -> Result<Vec<u32>> {
-        let ctx = self.get_context(account_id).await?;
-        let chat_id = ChatId::new(chat_id);
-        let list = chat_id
-            .get_similar_chat_ids(&ctx)
-            .await?
-            .into_iter()
-            .map(|(chat_id, _metric)| chat_id.to_u32())
-            .collect();
-        Ok(list)
-    }
-
     async fn get_chatlist_items_by_entries(
         &self,
         account_id: u32,
@@ -896,36 +849,8 @@ impl CommandApi {
         Ok(qr)
     }
 
-    /// Get QR code (text and SVG) that will offer a SecureJoin invitation.
-    /// The QR code is compatible to the OPENPGP4FPR format
-    /// so that a basic fingerprint comparison also works e.g. with OpenKeychain.
-    ///
-    /// The scanning device will pass the scanned content to `checkQr()` then;
-    /// if `checkQr()` returns `askVerifyContact` or `askVerifyGroup`
-    /// the securejoin protocol can be started using `secure_join()`
-    ///
-    /// @deprecated as of 2026-03; use create_qr_svg(get_chat_securejoin_qr_code()) instead.
-    ///
-    /// chat_id: If set to a group-chat-id,
-    ///     the SecureJoin QR code for the group is returned.
-    ///     If not set, the setup contact QR code is returned.
-    ///     See https://securejoin.delta.chat/ for details about both protocols.
-    ///
-    /// return format: `[code, svg]`
-    async fn get_chat_securejoin_qr_code_svg(
-        &self,
-        account_id: u32,
-        chat_id: Option<u32>,
-    ) -> Result<(String, String)> {
-        let ctx = self.get_context(account_id).await?;
-        let chat = chat_id.map(ChatId::new);
-        let qr = securejoin::get_securejoin_qr(&ctx, chat).await?;
-        let svg = get_securejoin_qr_svg(&ctx, chat).await?;
-        Ok((qr, svg))
-    }
-
     /// Continue the SecureJoin protocol
-    /// started on another device with `get_chat_securejoin_qr_code_svg()`.
+    /// started on another device with `get_chat_securejoin_qr_code()`.
     /// This function is typically called when `check_qr()` returns
     /// type=AskVerifyContact or type=AskVerifyGroup.
     ///
@@ -1026,11 +951,6 @@ impl CommandApi {
     ///   group
     ///
     /// - for broadcast channels, all recipients are returned, DC_CONTACT_ID_SELF is not included
-    ///
-    /// - for mailing lists, the behavior is not documented currently, we will decide on that later.
-    ///   for now, the UI should not show the list for mailing lists.
-    ///   (we do not know all members and there is not always a global mailing list address,
-    ///   so we could return only SELF or the known members; this is not decided yet)
     async fn get_chat_contacts(&self, account_id: u32, chat_id: u32) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         let contacts = chat::get_chat_contacts(&ctx, ChatId::new(chat_id)).await?;
@@ -1081,19 +1001,6 @@ impl CommandApi {
     async fn create_group_with_admin(&self, account_id: u32, name: String) -> Result<u32> {
         let ctx = self.get_context(account_id).await?;
         chat::create_group_with_admin(&ctx, &name)
-            .await
-            .map(|id| id.to_u32())
-    }
-
-    /// Create a new unencrypted group chat.
-    ///
-    /// Same as [`Self::create_group_chat`], but the chat is unencrypted and can only have
-    /// address-contacts. NB: Chats with similar names and the same members are merged on other
-    /// devices, but usually users don't create such chats and look up the existing one instead, so
-    /// chat split on the first device is acceptable.
-    async fn create_group_chat_unencrypted(&self, account_id: u32, name: String) -> Result<u32> {
-        let ctx = self.get_context(account_id).await?;
-        chat::create_group_unencrypted(&ctx, &name)
             .await
             .map(|id| id.to_u32())
     }
@@ -1720,14 +1627,11 @@ impl CommandApi {
         .await
     }
 
-    /// Add a single contact as a result of an explicit user action.
+    /// Deprecated 2026-12. UIs should not offer to create a contact by email address
+    /// and should not support mailto: links.
+    /// This API is about to be removed.
     ///
-    /// This will always create or look up an address-contact,
-    /// i.e. a contact identified by an email address,
-    /// with all messages sent to and from this contact being unencrypted.
-    /// If the user just clicked on an email address,
-    /// you should first check [`Self::lookup_contact_id_by_addr`]/`lookupContactIdByAddr.`,
-    /// and only if there is no contact yet, call this function here.
+    /// Add a single contact as a result of an explicit user action.
     ///
     /// Returns contact id of the created or existing contact.
     async fn create_contact(
@@ -1783,11 +1687,8 @@ impl CommandApi {
 
     /// Returns ids of known and unblocked contacts.
     ///
-    /// By default, key-contacts are listed.
-    ///
     /// * `list_flags` - A combination of flags:
     ///   - `DC_GCL_ADD_SELF` - Add SELF unless filtered by other parameters.
-    ///   - `DC_GCL_ADDRESS` - List address-contacts instead of key-contacts.
     /// * `query` - A string to filter the list.
     async fn get_contact_ids(
         &self,
@@ -1879,6 +1780,10 @@ impl CommandApi {
         Contact::get_encrinfo(&ctx, ContactId::new(contact_id)).await
     }
 
+    /// Deprecated 2026-12. UIs should not offer to create a contact by email address
+    /// and should not support mailto: links.
+    /// This API is about to be removed.
+    ///
     /// Looks up a known and unblocked contact with a given e-mail address.
     /// To get a list of all known and unblocked contacts, use contacts_get_contacts().
     ///
@@ -1917,6 +1822,7 @@ impl CommandApi {
     /// Imports contacts from a vCard file located at the given path.
     ///
     /// Returns the ids of created/modified contacts in the order they appear in the vCard.
+    /// Contacts without a valid key are skipped.
     async fn import_vcard(&self, account_id: u32, path: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         let vcard = tokio::fs::read(Path::new(&path)).await?;
@@ -1931,6 +1837,7 @@ impl CommandApi {
     /// Imports contacts from a vCard.
     ///
     /// Returns the ids of created/modified contacts in the order they appear in the vCard.
+    /// Contacts without a valid key are skipped.
     async fn import_vcard_contents(&self, account_id: u32, vcard: String) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         Ok(deltachat::contact::import_vcard(&ctx, &vcard)
@@ -2078,33 +1985,10 @@ impl CommandApi {
         qr::format_backup(&qr)
     }
 
-    /// Returns the rendered QR code for the running [`CommandApi::provide_backup`].
-    ///
-    /// This QR code can be used in [`CommandApi::get_backup`] on a second device to
-    /// retrieve the backup and setup this second device.
-    ///
-    /// This call will block until the QR code is ready,
-    /// even if there is no concurrent call to [`CommandApi::provide_backup`],
-    /// but will fail after 60 seconds to avoid deadlocks.
-    ///
-    /// @deprecated as of 2026-03; use `create_qr_svg(get_backup_qr())` instead.
-    ///
-    /// Returns the QR code rendered as an SVG image.
-    async fn get_backup_qr_svg(&self, account_id: u32) -> Result<String> {
-        let ctx = self.get_context(account_id).await?;
-        let qr = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.inner_get_backup_qr(account_id),
-        )
-        .await
-        .context("Backup provider did not start in time")?
-        .context("Failed to get backup QR code")?;
-        generate_backup_qr(&ctx, &qr).await
-    }
-
     /// Renders the given text as a QR code SVG image.
-    async fn create_qr_svg(&self, text: String) -> Result<String> {
-        create_qr_svg(&text)
+    async fn create_qr_svg(&self, account_id: u32, text: String) -> Result<String> {
+        let ctx = self.get_context(account_id).await?;
+        create_qr_svg(&ctx, &text).await
     }
 
     /// Gets a backup from a remote provider.
@@ -2250,6 +2134,10 @@ impl CommandApi {
     //                   webxdc
     // ---------------------------------------------
 
+    /// Sends a status update for a webxdc instance.
+    ///
+    /// In a broadcast channel, an update sent by a subscriber goes to the channel owner only,
+    /// and its `info`, `document` and `summary` are ignored.
     async fn send_webxdc_status_update(
         &self,
         account_id: u32,
@@ -2490,7 +2378,7 @@ impl CommandApi {
         let ctx = self.get_context(account_id).await?;
 
         let mut msg = Message::new(Viewtype::Sticker);
-        msg.set_file_and_deduplicate(&ctx, Path::new(&sticker_path), None, None)?;
+        msg.set_file_and_deduplicate(&ctx, Path::new(&sticker_path), None)?;
 
         let message_id = deltachat::chat::send_msg(&ctx, ChatId::new(chat_id), &mut msg).await?;
         Ok(message_id.to_u32())
@@ -2664,7 +2552,8 @@ impl CommandApi {
     }
 
     /// for desktop, get stickers from stickers folder,
-    /// grouped by the collection/folder they are in.
+    /// grouped by the collection/folder they are in,
+    /// most recently added first.
     async fn misc_get_stickers(&self, account_id: u32) -> Result<HashMap<String, Vec<String>>> {
         let ctx = self.get_context(account_id).await?;
         let account_folder = ctx
@@ -2692,17 +2581,28 @@ impl CommandApi {
                     || sticker_name.ends_with(".webp")
                     || sticker_name.ends_with(".gif")
                 {
-                    sticker_paths.push(
+                    let modified = sticker_entry
+                        .metadata()
+                        .await
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    sticker_paths.push((
+                        std::cmp::Reverse(modified),
                         sticker_entry
                             .path()
                             .to_str()
                             .map(|s| s.to_owned())
                             .context("path conversion to string failed")?,
-                    );
+                    ));
                 }
             }
             if !sticker_paths.is_empty() {
-                result.insert(pack_name, sticker_paths);
+                // Most recently added first.
+                sticker_paths.sort_unstable();
+                result.insert(
+                    pack_name,
+                    sticker_paths.into_iter().map(|(_, path)| path).collect(),
+                );
             }
         }
 
@@ -2776,7 +2676,7 @@ impl CommandApi {
         });
         message.set_text(text.unwrap_or_default());
         if let Some(file) = file {
-            message.set_file_and_deduplicate(&ctx, Path::new(&file), filename.as_deref(), None)?;
+            message.set_file_and_deduplicate(&ctx, Path::new(&file), filename.as_deref())?;
         }
         if let Some((latitude, longitude)) = location {
             message.set_location(latitude, longitude);
@@ -2828,7 +2728,7 @@ impl CommandApi {
         ));
         draft.set_text(text.unwrap_or_default());
         if let Some(file) = file {
-            draft.set_file_and_deduplicate(&ctx, Path::new(&file), filename.as_deref(), None)?;
+            draft.set_file_and_deduplicate(&ctx, Path::new(&file), filename.as_deref())?;
         }
         if let Some(id) = quoted_message_id {
             draft

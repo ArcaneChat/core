@@ -11,8 +11,7 @@ class TestGroupStressTests:
         chat = ac1.create_group_chat("title1", contacts=accounts)
 
         lp.sec("ac1: send message to new group chat")
-        msg1 = chat.send_text("hello")
-        assert msg1.is_encrypted()
+        chat.send_text("hello")
 
         assert chat.num_contacts() == 3 + 1
 
@@ -54,10 +53,7 @@ class TestGroupStressTests:
         assert sysmsg.chat.num_contacts() == 4
 
         lp.sec("ac5: waiting for message about addition to the chat")
-        sysmsg = ac5._evtracker.wait_next_incoming_message()
-        msg = sysmsg.chat.send_text("hello!")
-        # Message should be encrypted because keys of other members are gossiped
-        assert msg.is_encrypted()
+        ac5._evtracker.wait_next_incoming_message()
 
 
 def test_qr_group_join_and_chatting(acfactory, lp):
@@ -72,7 +68,6 @@ def test_qr_group_join_and_chatting(acfactory, lp):
 
     lp.sec("ac2: read member added message")
     msg = ac2._evtracker.wait_next_incoming_message()
-    assert msg.is_encrypted()
     assert msg.is_system_message()
     assert "added" in msg.text.lower()
 
@@ -80,19 +75,16 @@ def test_qr_group_join_and_chatting(acfactory, lp):
         m.is_system_message() and m.text == "Messages are end-to-end encrypted." for m in msg.chat.get_messages()
     )
     lp.sec("ac1: send message")
-    msg_out = chat1.send_text("hello")
-    assert msg_out.is_encrypted()
+    chat1.send_text("hello")
 
-    lp.sec("ac2: read message and check that it is encrypted")
+    lp.sec("ac2: read message")
     msg = ac2._evtracker.wait_next_incoming_message()
     assert msg.text == "hello"
-    assert msg.is_encrypted()
 
     lp.sec("ac2: send message and let ac1 read it")
     chat2.send_text("world")
     msg = ac1._evtracker.wait_next_incoming_message()
     assert msg.text == "world"
-    assert msg.is_encrypted()
 
     lp.sec("ac1: create QR code and let ac3 scan it, starting the securejoin")
     qr = ac1.get_setup_contact_qr()
@@ -105,7 +97,6 @@ def test_qr_group_join_and_chatting(acfactory, lp):
     lp.sec("ac1: add ac3 to the group")
     chat1.add_contact(ac3)
     msg = ac2._evtracker.wait_next_incoming_message()
-    assert msg.is_encrypted()
     assert msg.is_system_message()
     assert not msg.error
 
@@ -116,7 +107,6 @@ def test_qr_group_join_and_chatting(acfactory, lp):
     assert msg.is_system_message()
     msg = ac3._evtracker.wait_next_incoming_message()
     assert msg.text == "hi"
-    assert msg.is_encrypted()
 
 
 def test_ephemeral_timer(acfactory, lp):
@@ -187,16 +177,8 @@ def test_see_new_member_after_going_online(acfactory, tmp_path, lp):
     """
     ac1, ac2 = acfactory.get_online_accounts(2)
     ac2_addr = ac2.get_config("addr")
-    acfactory.remove_preconfigured_keys()
-    ac1_offl = acfactory.new_online_configuring_account(cloned_from=ac1)
-    for ac in [ac1, ac1_offl]:
-        ac.set_config("bcc_self", "1")
-    acfactory.bring_accounts_online()
-    dir = tmp_path / "exportdir"
-    dir.mkdir()
-    ac1.export_self_keys(str(dir))
-    ac1_offl.import_self_keys(str(dir))
-    ac1_offl.stop_io()
+    ac1_offl = acfactory.get_unconfigured_account()
+    ac1_offl.import_all(ac1.export_all(str(tmp_path)))
 
     lp.sec("ac1: create group QR, ac2 scans and joins")
     chat = ac1.create_group_chat("hello")
@@ -237,16 +219,8 @@ def test_use_new_group_after_going_online(acfactory, data, tmp_path, lp):
       missing, cannot encrypt".
     """
     ac1, ac2 = acfactory.get_online_accounts(2)
-    acfactory.remove_preconfigured_keys()
-    ac2_offl = acfactory.new_online_configuring_account(cloned_from=ac2)
-    for ac in [ac2, ac2_offl]:
-        ac.set_config("bcc_self", "1")
-    acfactory.bring_accounts_online()
-    dir = tmp_path / "exportdir"
-    dir.mkdir()
-    ac2.export_self_keys(str(dir))
-    ac2_offl.import_self_keys(str(dir))
-    ac2_offl.stop_io()
+    ac2_offl = acfactory.get_unconfigured_account()
+    ac2_offl.import_all(ac2.export_all(str(tmp_path)))
 
     lp.sec("ac1: set avatar")
     avatar_path = data.get_path("d.png")

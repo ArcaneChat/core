@@ -67,13 +67,6 @@ pub struct MessageObject {
     // summary - use/create another function if you need it
     subject: String,
 
-    /// True if the message was correctly encrypted&signed, false otherwise.
-    /// Historically, UIs showed a small padlock on the message then.
-    ///
-    /// Today, the UIs should instead show a small email-icon on the message
-    /// if `show_padlock` is `false`,
-    /// and nothing if it is `true`.
-    show_padlock: bool,
     is_info: bool,
     is_forwarded: bool,
 
@@ -231,7 +224,6 @@ impl MessageObject {
             has_deviating_timestamp: message.has_deviating_timestamp(),
 
             subject: message.get_subject().to_owned(),
-            show_padlock: message.get_showpadlock(),
             is_info: message.is_info(),
             is_forwarded: message.is_forwarded(),
             is_bot: message.is_bot(),
@@ -321,9 +313,9 @@ pub enum MessageViewtype {
     /// Message is an webxdc instance.
     Webxdc,
 
-    /// Message containing shared contacts represented as a vCard (virtual contact file)
-    /// with email addresses and possibly other fields.
-    /// Use `parse_vcard()` to retrieve them.
+    /// Message containing a shared contact represented as a vCard (virtual contact file)
+    /// with email address, key and possibly other fields.
+    /// Use `parse_vcard()` to retrieve it.
     Vcard,
 }
 
@@ -398,7 +390,6 @@ pub enum SystemMessageType {
     SecurejoinMessage,
     LocationStreamingEnabled,
     LocationOnly,
-    InvalidUnencryptedMail,
 
     /// Single chats info message telling that SecureJoin has started and the user should wait for it
     /// to complete.
@@ -461,7 +452,6 @@ impl From<deltachat::mimeparser::SystemMessage> for SystemMessageType {
             SystemMessage::MultiDeviceSync => SystemMessageType::MultiDeviceSync,
             SystemMessage::WebxdcStatusUpdate => SystemMessageType::WebxdcStatusUpdate,
             SystemMessage::WebxdcInfoMessage => SystemMessageType::WebxdcInfoMessage,
-            SystemMessage::InvalidUnencryptedMail => SystemMessageType::InvalidUnencryptedMail,
             SystemMessage::IrohNodeAddr => SystemMessageType::IrohNodeAddr,
             SystemMessage::SecurejoinWait => SystemMessageType::SecurejoinWait,
             SystemMessage::SecurejoinWaitTimeout => SystemMessageType::SecurejoinWaitTimeout,
@@ -655,7 +645,6 @@ impl MessageData {
                 context,
                 Path::new(&file),
                 self.filename.as_deref(),
-                None,
             )?;
         }
         if let Some((latitude, longitude)) = self.location {

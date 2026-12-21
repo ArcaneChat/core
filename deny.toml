@@ -1,3 +1,8 @@
+[graph]
+# Production builds do not include dev-dependencies
+# so automated default cargo-deny checking doesn't need to consider them.
+exclude-dev = true
+
 [advisories]
 ignore = [
     # Timing attack on RSA.
@@ -7,24 +12,19 @@ ignore = [
     # <https://rustsec.org/advisories/RUSTSEC-2023-0071>
     "RUSTSEC-2023-0071",
 
-    # Unmaintained instant
-    "RUSTSEC-2024-0384",
+    # Minor issue in curve25519-dalek with AVX-512 backend.
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0620>
+    # curve25519-dalek is a transitive dependency of rPGP.
+    # rPGP also ignores this advisory: <https://github.com/rpgp/rpgp/pull/923>
+    "RUSTSEC-2026-0620",
 
-    # Unmaintained paste
-    "RUSTSEC-2024-0436",
-
-    # Unmaintained pin-utils
-    # <https://rustsec.org/advisories/RUSTSEC-2026-0441>
-    "RUSTSEC-2026-0441",
+    # Unmaintained chrono
+    # <https://github.com/chatmail/async-imap/issues/165>
+    "RUSTSEC-2026-0543",
 
     # Unmaintained astral-tokio-tar
     # <https://rustsec.org/advisories/RUSTSEC-2026-0440>
     "RUSTSEC-2026-0440",
-
-    # Unmaintained rustls-pemfile
-    # It is a transitive dependency of iroh 0.35.0,
-    # this should be fixed by upgrading to iroh 1.0 once it is released.
-    "RUSTSEC-2025-0134",
 
     # rustls-webpki v0.102.8
     # We cannot upgrade to >=0.103.10 because
@@ -55,6 +55,45 @@ ignore = [
     # <https://rustsec.org/advisories/RUSTSEC-2026-0119>
     "RUSTSEC-2026-0119",
 
+    # hickory-proto 0.25.2 panics in SVCB and HTTPS record parsing.
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0487>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0489>
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+
+    # hickory-proto 0.25.2 incorrect DNSSEC validation
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0504>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0505>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0511> (NSEC)
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0512>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0514>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0530>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0531>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0532> (NSEC3)
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0549>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0550>
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0551>
+    "RUSTSEC-2026-0504",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0532",
+    "RUSTSEC-2026-0549",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+
+    # hickory-proto 0.25.2 panic (assertion failure) in zone file parser.
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0490>
+    "RUSTSEC-2026-0490",
+
+    # hickory-proto 0.25.2 "memory amplification",
+    # passing record number from DNS message to Vec::with_capacity()
+    # <https://rustsec.org/advisories/RUSTSEC-2026-0491>
+    "RUSTSEC-2026-0491",
+
     # Timing side channel in ml-dsa dependency of rPGP.
     # We enable PQC for encryption rather than signatures.
     # <https://rustsec.org/advisories/RUSTSEC-2025-0144>
@@ -79,17 +118,22 @@ skip = [
      { name = "base64", version = "0.22.1" },
      { name = "bitflags", version = "1.3.2" },
      { name = "constant_time_eq", version = "0.3.1" },
+     { name = "convert_case", version = "0.5.0" },
      { name = "cpufeatures", version = "0.2.17" },
      { name = "derive_more-impl", version = "1.0.0" },
      { name = "derive_more", version = "1.0.0" },
      { name = "event-listener", version = "2.5.3" },
+     { name = "foldhash", version = "0.1.5" },
      { name = "getrandom", version = "0.2.12" },
      { name = "getrandom", version = "0.3.3" },
+     { name = "hashbrown", version = "0.15.4" },
+     { name = "hashbrown", version = "0.16.1" },
      { name = "heck", version = "0.4.1" },
      { name = "http", version = "0.2.12" },
      { name = "hybrid-array", version = "0.2.3" },
      { name = "linux-raw-sys", version = "0.4.14" },
      { name = "lru", version = "0.12.5" },
+     { name = "miniz_oxide", version = "0.8.8" },
      { name = "netlink-packet-route", version = "0.17.1" },
      { name = "nom", version = "7.1.3" },
      { name = "rand_chacha", version = "0.3.1" },
@@ -137,6 +181,7 @@ skip = [
 allow = [
     "0BSD",
     "Apache-2.0",
+    "blessing", # SQLite Blessing, SQLite is also in public domain
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0", # Boost Software License 1.0
@@ -148,6 +193,7 @@ allow = [
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "Unlicense",
+    "WTFPL", # libtomcrypt from SQLite source bundle is WTFPL + public domain
     "Zlib",
 ]
 
