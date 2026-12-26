@@ -120,8 +120,9 @@ pub async fn get_securejoin_qr(context: &Context, chat: Option<ChatId>) -> Resul
     // Auth token authenticates the joiner
     // and adds the contact to the group
     // if there is an associated group ID.
-    let auth = create_id();
-    token::save(context, Namespace::Auth, grpid, &auth, time()).await?;
+    //let auth = create_id();
+    //token::save(context, Namespace::Auth, grpid, &auth, time()).await?;
+    let auth = token::lookup_or_new(context, Namespace::Auth, grpid).await?;
 
     let fingerprint = self_fingerprint(context).await?;
 
