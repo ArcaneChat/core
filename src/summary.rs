@@ -9,6 +9,7 @@ use num_traits::FromPrimitive;
 
 use crate::calls::CallState;
 use crate::chat::Chat;
+use crate::config::Config;
 use crate::constants::Chattype;
 use crate::constants::DC_DESIRED_TEXT_LEN;
 use crate::contact::{Contact, ContactId};
@@ -19,6 +20,71 @@ use crate::param::Param;
 use crate::stock_str;
 use crate::stock_str::msg_reacted;
 use crate::tools::truncate;
+
+/// Replaces known @<40-hex-fingerprint> mention tokens with local contact names for display.
+pub(crate) async fn replace_fingerprint_mentions(context: &Context, text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    let mut index = 0;
+
+    while index + 41 <= bytes.len() {
+        let is_mention_start =
+            bytes[index] == b'@' && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric());
+        if is_mention_start {
+            let fingerprint_start = index + 1;
+            let mention_end = fingerprint_start + 40;
+            let is_fingerprint = bytes[fingerprint_start..mention_end]
+                .iter()
+                .all(u8::is_ascii_hexdigit);
+            let has_valid_end =
+                mention_end == bytes.len() || !bytes[mention_end].is_ascii_hexdigit();
+
+            if is_fingerprint && has_valid_end {
+                output.push_str(&text[copied_until..index]);
+                let fingerprint = &text[fingerprint_start..mention_end];
+                let contact_id = crate::contact::lookup_id_by_fingerprint(context, fingerprint)
+                    .await
+                    .unwrap_or(None);
+                let display_name = match contact_id {
+                    Some(ContactId::SELF) => {
+                        let configured_name = context
+                            .get_config(Config::Displayname)
+                            .await
+                            .ok()
+                            .flatten()
+                            .filter(|name| !name.trim().is_empty());
+                        match configured_name {
+                            Some(name) => Some(name),
+                            None => Contact::get_by_id(context, ContactId::SELF)
+                                .await
+                                .ok()
+                                .map(|contact| contact.get_display_name().to_string()),
+                        }
+                    }
+                    Some(contact_id) => Contact::get_by_id(context, contact_id)
+                        .await
+                        .ok()
+                        .map(|contact| contact.get_display_name().to_string()),
+                    None => None,
+                };
+                if let Some(display_name) = display_name.filter(|name| !name.trim().is_empty()) {
+                    output.push('@');
+                    output.push_str(&display_name);
+                } else {
+                    output.push('@');
+                    output.push_str(&stock_str::unknown(context));
+                }
+                copied_until = mention_end;
+                index = mention_end;
+            }
+        }
+        index += 1;
+    }
+
+    output.push_str(&text[copied_until..]);
+    output
+}
 
 /// Prefix displayed before message and separated by ":" in the chatlist.
 #[derive(Debug)]
@@ -271,10 +337,11 @@ impl Message {
             }
         };
 
+        let display_text = replace_fingerprint_mentions(context, self.text.trim()).await;
         let text = if approx_chars > 0 {
-            truncate(self.text.trim(), approx_chars).to_string()
+            truncate(&display_text, approx_chars).to_string()
         } else {
-            self.text.trim().to_string()
+            display_text
         };
 
         let summary = if let Some(type_file) = type_file {
@@ -341,6 +408,56 @@ mod tests {
     use crate::contact::make_vcard;
     use crate::param::Param;
     use crate::test_utils::TestContext;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_summary_and_quote_replace_mention_fingerprint_with_local_name() {
+        let d = TestContext::new_alice().await;
+        d.ctx
+            .set_config(Config::Displayname, Some("My Profile Name"))
+            .await
+            .unwrap();
+        let fingerprint = "0123456789abcdef0123456789abcdef01234567";
+        crate::contact::Contact::add_or_lookup_ext(
+            &d.ctx,
+            "Local Contact Name",
+            "mention@example.net",
+            fingerprint,
+            crate::contact::Origin::AddressBook,
+        )
+        .await
+        .unwrap();
+
+        let msg = Message::new_text(format!("Hi @{fingerprint}!"));
+        assert_eq!(msg.get_summary_text(&d.ctx).await, "Hi @Local Contact Name!");
+
+        let mut reply = Message::new_text("reply".to_string());
+        let raw_quote = format!("Quoted @{fingerprint}");
+        reply.set_quote_text(Some((raw_quote.clone(), false)));
+        assert_eq!(
+            reply.quoted_text_for_display(&d.ctx).await.as_deref(),
+            Some("Quoted @Local Contact Name")
+        );
+        assert_eq!(reply.quoted_text().as_deref(), Some(raw_quote.as_str()));
+
+        let self_fingerprint = crate::contact::get_contact_fingerprint(&d.ctx, ContactId::SELF)
+            .await
+            .unwrap()
+            .unwrap();
+        let self_mention = Message::new_text(format!("Hi @{self_fingerprint}!"));
+        assert_eq!(self_mention.get_summary_text(&d.ctx).await, "Hi @My Profile Name!");
+
+        d.ctx.set_config(Config::Displayname, None).await.unwrap();
+        let fallback_name =
+            crate::contact::Contact::get_by_id(&d.ctx, ContactId::SELF)
+                .await
+                .unwrap()
+                .get_display_name()
+                .to_string();
+        assert_eq!(
+            self_mention.get_summary_text(&d.ctx).await,
+            format!("Hi @{fallback_name}!")
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_get_summary_text() {
