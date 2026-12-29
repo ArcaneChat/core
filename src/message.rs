@@ -1312,6 +1312,13 @@ impl Message {
         self.param.get(Param::Quote).map(|s| s.to_string())
     }
 
+    /// Returns quoted message text formatted for display, replacing known mention fingerprints
+    /// with local contact names.
+    pub async fn quoted_text_for_display(&self, context: &Context) -> Option<String> {
+        let quoted_text = self.quoted_text()?;
+        Some(crate::summary::replace_fingerprint_mentions(context, &quoted_text).await)
+    }
+
     /// Returns quoted message, if any.
     pub async fn quoted_message(&self, context: &Context) -> Result<Option<Message>> {
         if self.param.get(Param::Quote).is_some() && !self.is_forwarded() {

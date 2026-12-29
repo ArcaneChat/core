@@ -2152,6 +2152,9 @@ int             dc_may_be_valid_addr         (const char* addr);
 uint32_t        dc_lookup_contact_id_by_addr (dc_context_t* context, const char* addr);
 
 
+uint32_t        dc_lookup_contact_id_by_fingerprint (dc_context_t* context, const char* fingerprint);
+
+
 /**
  * Deprecated 2026-12. UIs should not offer to create a contact by email address
  * and should not support mailto: links.
@@ -7098,6 +7101,9 @@ void dc_event_unref(dc_event_t* event);
 /// Device message explaining that unencrypted messages
 /// can't be sent or received anymore.
 #define DC_STR_NO_MORE_UNENCRYPTED 250
+
+/// "Unknown"
+#define DC_STR_UNKNOWN 99999
 
 /**
  * @}

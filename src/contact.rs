@@ -360,6 +360,38 @@ pub async fn get_contact_fingerprint(
     }
 }
 
+/// Looks up a contact by its fingerprint.
+///
+/// Returns `Ok(None)` if the fingerprint is not known to this account.
+pub async fn lookup_id_by_fingerprint(
+    context: &Context,
+    fingerprint: &str,
+) -> Result<Option<ContactId>> {
+    let fingerprint = fingerprint.trim();
+    if fingerprint.is_empty() {
+        return Ok(None);
+    }
+
+    if self_fingerprint_opt(context)
+        .await?
+        .is_some_and(|self_fingerprint| self_fingerprint.eq_ignore_ascii_case(fingerprint))
+    {
+        return Ok(Some(ContactId::SELF));
+    }
+
+    let contact_id: Option<ContactId> = context
+        .sql
+        .query_get_value(
+            "SELECT id FROM contacts
+             WHERE fingerprint=?1 COLLATE NOCASE AND id>?2
+             ORDER BY blocked ASC, last_seen DESC
+             LIMIT 1",
+            (fingerprint, ContactId::LAST_SPECIAL),
+        )
+        .await?;
+    Ok(contact_id)
+}
+
 /// Imports public key into the public key store.
 ///
 /// They key may come from Autocrypt header,

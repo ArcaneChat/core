@@ -45,6 +45,9 @@ pub enum StockMessage {
     #[strum(props(fallback = "Draft"))]
     Draft = 3,
 
+    #[strum(props(fallback = "Unknown"))]
+    Unknown = 99999,
+
     #[strum(props(fallback = "Voice message"))]
     VoiceMessage = 7,
 
@@ -542,6 +545,11 @@ pub(crate) fn self_msg(context: &Context) -> String {
 /// Stock string: `Draft`.
 pub(crate) fn draft(context: &Context) -> String {
     translated(context, StockMessage::Draft)
+}
+
+/// Stock string: `Unknown`.
+pub(crate) fn unknown(context: &Context) -> String {
+    translated(context, StockMessage::Unknown)
 }
 
 /// Stock string: `Voice message`.

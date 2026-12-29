@@ -2063,6 +2063,26 @@ pub unsafe extern "C" fn dc_lookup_contact_id_by_addr(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dc_lookup_contact_id_by_fingerprint(
+    context: *mut dc_context_t,
+    fingerprint: *const libc::c_char,
+) -> u32 {
+    if context.is_null() || fingerprint.is_null() {
+        eprintln!("ignoring careless call to dc_lookup_contact_id_by_fingerprint()");
+        return 0;
+    }
+    let ctx = unsafe { &*context };
+
+    block_on(deltachat::contact::lookup_id_by_fingerprint(
+        ctx,
+        &to_string_lossy(fingerprint),
+    ))
+    .unwrap_or_log_default(ctx, "failed to lookup contact by fingerprint")
+    .map(|id| id.to_u32())
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dc_create_contact(
     context: *mut dc_context_t,
     name: *const libc::c_char,
@@ -3720,9 +3740,7 @@ pub unsafe extern "C" fn dc_msg_get_quoted_text(msg: *const dc_msg_t) -> *mut li
         return ptr::null_mut();
     }
     let ffi_msg = unsafe { &*msg };
-    ffi_msg
-        .message
-        .quoted_text()
+    block_on(ffi_msg.message.quoted_text_for_display(&ffi_msg.context))
         .map_or_else(ptr::null_mut, |s| s.strdup())
 }
 
