@@ -21,7 +21,7 @@ use crate::stock_str;
 use crate::stock_str::msg_reacted;
 use crate::tools::truncate;
 
-/// Replaces known @<40-hex-fingerprint> mention tokens with local contact names for display.
+/// Replaces known @<40|64-hex-fingerprint> mention tokens with local contact names for display.
 pub(crate) async fn replace_fingerprint_mentions(context: &Context, text: &str) -> String {
     let bytes = text.as_bytes();
     let mut output = String::with_capacity(text.len());
@@ -33,14 +33,17 @@ pub(crate) async fn replace_fingerprint_mentions(context: &Context, text: &str) 
             bytes[index] == b'@' && (index == 0 || !bytes[index - 1].is_ascii_alphanumeric());
         if is_mention_start {
             let fingerprint_start = index + 1;
-            let mention_end = fingerprint_start + 40;
-            let is_fingerprint = bytes[fingerprint_start..mention_end]
-                .iter()
-                .all(u8::is_ascii_hexdigit);
-            let has_valid_end =
-                mention_end == bytes.len() || !bytes[mention_end].is_ascii_hexdigit();
+            let fingerprint_len = [64, 40].into_iter().find(|length| {
+                let mention_end = fingerprint_start + *length;
+                mention_end <= bytes.len()
+                    && bytes[fingerprint_start..mention_end]
+                        .iter()
+                        .all(u8::is_ascii_hexdigit)
+                    && (mention_end == bytes.len() || !bytes[mention_end].is_ascii_hexdigit())
+            });
 
-            if is_fingerprint && has_valid_end {
+            if let Some(fingerprint_len) = fingerprint_len {
+                let mention_end = fingerprint_start + fingerprint_len;
                 output.push_str(&text[copied_until..index]);
                 let fingerprint = &text[fingerprint_start..mention_end];
                 let contact_id = crate::contact::lookup_id_by_fingerprint(context, fingerprint)
@@ -429,6 +432,26 @@ mod tests {
 
         let msg = Message::new_text(format!("Hi @{fingerprint}!"));
         assert_eq!(msg.get_summary_text(&d.ctx).await, "Hi @Local Contact Name!");
+
+        let v6_fingerprint = "0123456789abcdef".repeat(4);
+        crate::contact::Contact::add_or_lookup_ext(
+            &d.ctx,
+            "V6 Contact Name",
+            "mention-v6@example.net",
+            &v6_fingerprint,
+            crate::contact::Origin::AddressBook,
+        )
+        .await
+        .unwrap();
+        let v6_msg = Message::new_text(format!("V6 @{v6_fingerprint}!"));
+        assert_eq!(v6_msg.get_summary_text(&d.ctx).await, "V6 @V6 Contact Name!");
+
+        let unknown_v6_fingerprint = "fedcba9876543210".repeat(4);
+        let unknown_v6_msg = Message::new_text(format!("Unknown @{unknown_v6_fingerprint}!"));
+        assert_eq!(
+            unknown_v6_msg.get_summary_text(&d.ctx).await,
+            "Unknown @Unknown!"
+        );
 
         let mut reply = Message::new_text("reply".to_string());
         let raw_quote = format!("Quoted @{fingerprint}");
