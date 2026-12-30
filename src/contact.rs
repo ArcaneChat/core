@@ -383,8 +383,7 @@ pub async fn lookup_id_by_fingerprint(
         .sql
         .query_get_value(
             "SELECT id FROM contacts
-             WHERE fingerprint=?1 COLLATE NOCASE AND id>?2
-             ORDER BY blocked ASC, last_seen DESC
+             WHERE fingerprint=?1 AND id>?2
              LIMIT 1",
             (fingerprint, ContactId::LAST_SPECIAL),
         )
